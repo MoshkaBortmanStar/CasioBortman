@@ -34,8 +34,19 @@ object LifelogProtocol {
     const val START_REASON_LOW_BATTERY: Byte = 1
     const val START_REASON_LOW_TEMPERATURE: Byte = 2
     const val START_REASON_FLASH_NOT_ERASED: Byte = 3
-    const val START_REASON_BUSY: Byte = 4
+    const val START_REASON_LOW_BUSY: Byte = 4
+    const val START_REASON_BUSY: Byte = START_REASON_LOW_BUSY
     const val START_REASON_IN_PREPARATION: Byte = 7
+
+    fun describeStartStateError(reason: Byte): String = when (reason) {
+        START_REASON_LOW_BATTERY -> "Низкий заряд батареи часов"
+        START_REASON_LOW_TEMPERATURE -> "Слишком низкая температура часов"
+        START_REASON_FLASH_NOT_ERASED -> "Флеш-память часов не готова"
+        START_REASON_LOW_BUSY ->
+            "Часы заняты (код 4): выйдите на главный экран времени на часах и повторите через 5 сек"
+        START_REASON_IN_PREPARATION -> "Часы ещё готовят данные (код 7) — повторите через пару секунд"
+        else -> "Часы отклонили старт передачи (reason=$reason)"
+    }
 
     data class DrspLifelogMessage(
         val command: Byte,

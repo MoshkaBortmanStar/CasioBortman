@@ -185,7 +185,11 @@ data class LifelogDailyDigest(
     val zoneDurations: List<LifelogActivityZoneDuration>,
     val sleep: LifelogSleepSession?,
     val nightlyRecharge: LifelogNightlyRecharge?,
-    val cardioStatus: LifelogCardioStatus?
+    val cardioStatus: LifelogCardioStatus?,
+    val hourlyMinMaxHr: List<Pair<Int?, Int?>> = emptyList(),
+    val activeCaloriesKcal: Int? = null,
+    val stepGoal: Int? = null,
+    val distanceMeters: Int? = null
 )
 
 data class DecodedLifelogDump(
@@ -698,6 +702,15 @@ object LifelogDecoder {
             else -> sameDay.lastOrNull { it.avgHeartRateBpm != null }?.avgHeartRateBpm
         }
 
+        val mergedHourlyMinMaxHr = (0 until 24).map { hour ->
+            val mins = sameDay.mapNotNull { it.hourlyMinMaxHr.getOrNull(hour)?.first }
+            val maxs = sameDay.mapNotNull { it.hourlyMinMaxHr.getOrNull(hour)?.second }
+            mins.minOrNull() to maxs.maxOrNull()
+        }
+        val mergedActiveCalories = sameDay.mapNotNull { it.activeCaloriesKcal }.maxOrNull()
+        val mergedStepGoal = sameDay.lastOrNull { it.stepGoal != null }?.stepGoal
+        val mergedDistanceMeters = sameDay.mapNotNull { it.distanceMeters }.maxOrNull()
+
         return LifelogDailyDigest(
             date = targetDate,
             totalSteps = totalSteps,
@@ -715,7 +728,11 @@ object LifelogDecoder {
             zoneDurations = mergedZones,
             sleep = mergedSleep,
             nightlyRecharge = mergedRecharge,
-            cardioStatus = mergedCardio
+            cardioStatus = mergedCardio,
+            hourlyMinMaxHr = mergedHourlyMinMaxHr,
+            activeCaloriesKcal = mergedActiveCalories,
+            stepGoal = mergedStepGoal,
+            distanceMeters = mergedDistanceMeters
         )
     }
 
@@ -1268,6 +1285,14 @@ object LifelogDecoder {
                 else -> snapRestHr
             }
 
+            val hourlyHr = when {
+                isCurrentDay && currentSnapshot != null && currentSnapshot.hourlyMinMaxHr.isNotEmpty() ->
+                    currentSnapshot.hourlyMinMaxHr
+                daySummary != null && daySummary.hourlyMinMaxHr.isNotEmpty() ->
+                    daySummary.hourlyMinMaxHr
+                else -> emptyList()
+            }
+
             LifelogDailyDigest(
                 date = date,
                 totalSteps = totalSteps,
@@ -1285,7 +1310,9 @@ object LifelogDecoder {
                 zoneDurations = zones,
                 sleep = daySleep,
                 nightlyRecharge = dayRecharge,
-                cardioStatus = if (isCurrentDay) currentSnapshot?.cardioStatus ?: standaloneCardio else null
+                cardioStatus = if (isCurrentDay) currentSnapshot?.cardioStatus ?: standaloneCardio else null,
+                hourlyMinMaxHr = hourlyHr,
+                activeCaloriesKcal = daySummary?.activeCaloriesKcal
             )
         }
     }

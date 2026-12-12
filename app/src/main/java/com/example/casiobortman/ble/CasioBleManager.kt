@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.example.casiobortman.protocol.ActivityLog3515Decoder
+import com.example.casiobortman.protocol.ActivityLogProtocol
 import com.example.casiobortman.protocol.AlarmCodec
 import com.example.casiobortman.protocol.AllFeaturesOpcode
 import com.example.casiobortman.protocol.CasioUuids
@@ -32,6 +34,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
@@ -44,6 +47,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -70,6 +74,7 @@ class CasioBleManager(
 
     private val appIdStorage = AppIdStorage(appContext)
     private val lifelogStorage = LifelogDumpStorage(appContext)
+    private val workoutStorage = WorkoutDumpStorage(appContext)
 
     private val logIdCounter = AtomicLong(0L)
     private val allFeaturesMutex = Mutex()
@@ -113,6 +118,12 @@ class CasioBleManager(
     private val _savedDumps = MutableStateFlow<List<LifelogDumpSummary>>(emptyList())
     val savedDumps: StateFlow<List<LifelogDumpSummary>> = _savedDumps.asStateFlow()
 
+    private val _workoutTransferState = MutableStateFlow(WorkoutTransferState())
+    val workoutTransferState: StateFlow<WorkoutTransferState> = _workoutTransferState.asStateFlow()
+
+    private val _savedWorkoutDumps = MutableStateFlow<List<WorkoutDumpSummary>>(emptyList())
+    val savedWorkoutDumps: StateFlow<List<WorkoutDumpSummary>> = _savedWorkoutDumps.asStateFlow()
+
     private val _sentNotificationIds = MutableStateFlow<List<Int>>(emptyList())
     val sentNotificationIds: StateFlow<List<Int>> = _sentNotificationIds.asStateFlow()
 
@@ -126,6 +137,7 @@ class CasioBleManager(
 
     init {
         _savedDumps.value = lifelogStorage.listDumps()
+        _savedWorkoutDumps.value = workoutStorage.listBundles()
         _sentNotificationIds.value = appIdStorage.getSentNotificationIds()
     }
 
@@ -133,6 +145,12 @@ class CasioBleManager(
 
     fun refreshSavedDumps() {
         _savedDumps.value = lifelogStorage.listDumps()
+    }
+
+    fun readWorkoutBundle(dumpId: String): WorkoutRawBundle? = workoutStorage.readBundle(dumpId)
+
+    fun refreshSavedWorkoutDumps() {
+        _savedWorkoutDumps.value = workoutStorage.listBundles()
     }
 
     fun getLastWatchSummary(): WatchDeviceSummary? {
@@ -278,6 +296,44 @@ class CasioBleManager(
             lastAutoConnectFailureMillis = System.currentTimeMillis()
         }
         result
+    }
+
+    /**
+     * Automatically connects to the saved or bonded Casio watch when the app enters foreground
+     * and BLE is currently disconnected. Serialized via [connectMutex] so it never races with
+     * manual connects or background notification forwarding.
+     *
+     * Returns `Result.success(true)` when a new connection was established, `Result.success(false)`
+     * when already connected/connecting or no eligible watch/permission/adapter is available.
+     */
+    suspend fun connectIfDisconnectedForForeground(): Result<Boolean> = connectMutex.withLock {
+        if (isCurrentlyConnected() || _connectionSnapshot.value.phase != ConnectionPhase.DISCONNECTED) {
+            return@withLock Result.success(false)
+        }
+        if (ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return@withLock Result.success(false)
+        }
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            return@withLock Result.success(false)
+        }
+        val target = resolveAutoConnectWatch(adapter)
+            ?: return@withLock Result.success(false)
+
+        appendLog(
+            BleLogDirection.INFO,
+            "AUTO-CONN",
+            "Автоподключение при входе к ${target.name} (${target.address})..."
+        )
+        connectLocked(
+            address = target.address,
+            displayName = target.name,
+            pairingMode = false
+        ).map { true }
     }
 
     private suspend fun connectLocked(
@@ -751,8 +807,8 @@ class CasioBleManager(
      */
     suspend fun downloadLifelog(): Result<LifelogDumpSummary> = runCatching {
         requireConnected()
-        if (_lifelogState.value.isRunning) {
-            error("Выгрузка Lifelog уже выполняется")
+        if (_lifelogState.value.isRunning || _workoutTransferState.value.isRunning) {
+            error("Выгрузка данных с часов уже выполняется")
         }
 
         _lifelogState.value = LifelogTransferState(
@@ -1072,6 +1128,733 @@ class CasioBleManager(
                 statusText = "Ошибка: ${err.message ?: "сбой передачи"}",
                 lastError = err.message
             )
+        }
+    }
+
+    /**
+     * Downloads DW-H5600-1 Activity Log workouts (categories `28..32`) over `CASIO_DATA_REQUEST_SP`
+     * and `CASIO_CONVOY` in strictly non-destructive read-only mode (never writes
+     * `CONVOY_KIND_LOG_STATUS_MANAGER` back to the watch so watch flash remains untouched).
+     *
+     * When [downloadAllSlots] is `false`, downloads slots with `isEnableLog && !isFinishedForAppTrans`,
+     * automatically falling back to all `isEnableLog` slots if all enabled slots were already marked
+     * transferred by another app.
+     */
+    suspend fun downloadWorkouts(downloadAllSlots: Boolean = false): Result<List<WorkoutDumpSummary>> = runCatching {
+        requireConnected()
+        if (_lifelogState.value.isRunning || _workoutTransferState.value.isRunning) {
+            error("Выгрузка данных с часов уже выполняется")
+        }
+
+        _workoutTransferState.value = WorkoutTransferState(
+            isRunning = true,
+            progressPercent = 0,
+            statusText = "Открытие сессии Activity Log (cat=28)..."
+        )
+        appendLog(
+            BleLogDirection.INFO,
+            "WORKOUT",
+            "Старт выгрузки тренировок (cat=28..32, режим=${if (downloadAllSlots) "все слоты 0..99" else "новые тренировки"})"
+        )
+
+        val eventChannel = Channel<GattNotification>(Channel.UNLIMITED)
+        val collectorJob = scope.launch {
+            transport.notifications.collect { notification ->
+                if (notification.characteristicUuid == CasioUuids.CASIO_DATA_REQUEST_SP ||
+                    notification.characteristicUuid == CasioUuids.CASIO_CONVOY
+                ) {
+                    eventChannel.trySend(notification)
+                }
+            }
+        }
+
+        var cccsEnabled = false
+        var sessionOpened = false
+        var changedConnParam = false
+        var hadError = false
+        val savedBundles = mutableListOf<WorkoutDumpSummary>()
+
+        try {
+            // 1. Enable CCC on DATA_REQUEST_SP & CONVOY
+            transport.setNotificationEnabled(
+                CasioUuids.CASIO_WATCH_FEATURES_SERVICE,
+                CasioUuids.CASIO_DATA_REQUEST_SP,
+                enabled = true
+            )
+            transport.setNotificationEnabled(
+                CasioUuids.CASIO_WATCH_FEATURES_SERVICE,
+                CasioUuids.CASIO_CONVOY,
+                enabled = true
+            )
+            cccsEnabled = true
+
+            // Drain any pre-existing notifications (e.g. lingering 00 01 04 LOW_BUSY after an interrupted transfer)
+            delay(PRE_START_NOTIFICATION_DRAIN_DELAY_MS)
+            val preDrainedCount = drainEventChannel(eventChannel)
+            if (preDrainedCount > 0) {
+                appendLog(
+                    BleLogDirection.INFO,
+                    "WORKOUT",
+                    "Сброшено устаревших уведомлений после включения CCC: $preDrainedCount"
+                )
+            }
+
+            // 2. Open Activity Log session: DRSP(cmd=0, cat=28) + CONVOY START_STATE
+            writeDrsp(
+                ActivityLogProtocol.encodeDrsp(
+                    command = ActivityLogProtocol.DRSP_CMD_START_TRANSACTION,
+                    category = ActivityLogProtocol.CATEGORY_SESSION
+                )
+            )
+            writeConvoy(LifelogProtocol.convoyStartState())
+
+            var startStateRetries = 0
+            var readyForParams = false
+            while (!readyForParams) {
+                val event = receiveWithTimeout(eventChannel, LIFELOG_WAIT_MS, "ожидание START_STATE / DRSP(cat=28)")
+                when (event.characteristicUuid) {
+                    CasioUuids.CASIO_CONVOY -> {
+                        val kind = event.value.firstOrNull() ?: continue
+                        when (kind) {
+                            LifelogProtocol.CONVOY_KIND_START_STATE -> {
+                                val startState = event.value.getOrNull(1) ?: (-1).toByte()
+                                val reason = event.value.getOrNull(2) ?: (-1).toByte()
+                                if (startState == 0.toByte()) {
+                                    appendLog(BleLogDirection.INFO, "WORKOUT", "START_STATE OK (cat=28)")
+                                } else if (reason == LifelogProtocol.START_REASON_IN_PREPARATION &&
+                                    startStateRetries < MAX_START_STATE_RETRIES
+                                ) {
+                                    startStateRetries++
+                                    _workoutTransferState.update {
+                                        it.copy(
+                                            statusText = "Часы готовят Activity Log ($startStateRetries/$MAX_START_STATE_RETRIES)..."
+                                        )
+                                    }
+                                    appendLog(
+                                        BleLogDirection.INFO,
+                                        "WORKOUT",
+                                        "Часы готовят Activity Log (код 7, попытка $startStateRetries/$MAX_START_STATE_RETRIES) — ждём 3 сек..."
+                                    )
+                                    delay(START_STATE_RETRY_DELAY_MS)
+                                    drainEventChannel(eventChannel)
+                                    writeConvoy(LifelogProtocol.convoyStartState())
+                                } else if (reason == LifelogProtocol.START_REASON_LOW_BUSY &&
+                                    startStateRetries < MAX_START_STATE_RETRIES
+                                ) {
+                                    startStateRetries++
+                                    _workoutTransferState.update {
+                                        it.copy(
+                                            statusText = "Часы заняты (код 4), сброс транзакции ($startStateRetries/$MAX_START_STATE_RETRIES)..."
+                                        )
+                                    }
+                                    appendLog(
+                                        BleLogDirection.WARN,
+                                        "WORKOUT",
+                                        "START_STATE LOW_BUSY (код 4, попытка $startStateRetries/$MAX_START_STATE_RETRIES) — шлём ABORT(cat=28), ждём 3 сек и повторяем"
+                                    )
+                                    writeDrsp(
+                                        ActivityLogProtocol.encodeDrsp(
+                                            command = ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION,
+                                            category = ActivityLogProtocol.CATEGORY_SESSION
+                                        )
+                                    )
+                                    delay(START_STATE_RETRY_DELAY_MS)
+                                    drainEventChannel(eventChannel)
+                                    writeDrsp(
+                                        ActivityLogProtocol.encodeDrsp(
+                                            command = ActivityLogProtocol.DRSP_CMD_START_TRANSACTION,
+                                            category = ActivityLogProtocol.CATEGORY_SESSION
+                                        )
+                                    )
+                                    writeConvoy(LifelogProtocol.convoyStartState())
+                                } else {
+                                    error(describeStartStateError(reason))
+                                }
+                            }
+                            LifelogProtocol.CONVOY_KIND_FAIL_REASON -> {
+                                val code = event.value.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
+                                error("Часы прервали старт Activity Log (failReason=$code)")
+                            }
+                        }
+                    }
+
+                    CasioUuids.CASIO_DATA_REQUEST_SP -> {
+                        val msg = ActivityLogProtocol.decodeDrsp(event.value)
+                        when (msg.command) {
+                            ActivityLogProtocol.DRSP_CMD_START_TRANSACTION -> {
+                                readyForParams = true
+                                sessionOpened = true
+                            }
+                            ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION -> {
+                                error("Часы отклонили старт Activity Log (ABORT)")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Negotiate CONVOY connection parameters + CurrentParameter2
+            _workoutTransferState.update { it.copy(statusText = "Согласование параметров CONVOY...") }
+            writeConvoy(LifelogProtocol.convoyConnectionParameterNotChange())
+            awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CONNECTION_PARAMETER)
+
+            writeConvoy(LifelogProtocol.convoyConnectionParameterAndroid(15_000))
+            awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CONNECTION_PARAMETER)
+            changedConnParam = true
+
+            writeConvoy(LifelogProtocol.convoyCurrentParameter2Zero())
+            val watchParam2 = awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CURRENT_PARAMETER_2)
+            writeConvoy(watchParam2)
+            val confirmedParam2 = awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CURRENT_PARAMETER_2)
+            val paramInfo = ActivityLogProtocol.parseCurrentParameter2(confirmedParam2)
+                ?: ActivityLogProtocol.parseCurrentParameter2(watchParam2)
+            val sectorSize = paramInfo?.sectorSize ?: ActivityLogProtocol.FLASH_BLOCK_LENGTH
+            appendLog(
+                BleLogDirection.INFO,
+                "WORKOUT",
+                "CONVOY параметры: MTU=${paramInfo?.mtuSize ?: -1}, sectorSize=$sectorSize"
+            )
+
+            // 4. Read 1024-byte ActLogGroupHeader (cat=29, 4 x 256B non-sector)
+            _workoutTransferState.update {
+                it.copy(progressPercent = 4, statusText = "Чтение каталога слотов (cat=29)...")
+            }
+            val groupHeaderStream = ByteArrayOutputStream(ActivityLogProtocol.GROUP_HEADER_TOTAL_SIZE)
+            for (chunkIndex in 0 until 4) {
+                val offset = chunkIndex * ActivityLogProtocol.GROUP_HEADER_CHUNK_SIZE
+                val chunk = receiveActivityLogTransfer(
+                    eventChannel = eventChannel,
+                    category = ActivityLogProtocol.CATEGORY_GROUP_HEADER,
+                    address = offset,
+                    length = ActivityLogProtocol.GROUP_HEADER_CHUNK_SIZE,
+                    oneDataSize = ActivityLogProtocol.ONE_DATA_SIZE_HEADER,
+                    useSector = false,
+                    sectorSize = ActivityLogProtocol.GROUP_HEADER_CHUNK_SIZE
+                )
+                groupHeaderStream.write(chunk)
+            }
+            val groupHeader = ActivityLogProtocol.ActLogGroupHeaderParser(groupHeaderStream.toByteArray())
+            val enabledSlots = groupHeader.enabledSlots()
+            val newSlots = groupHeader.newSlots()
+
+            appendLog(
+                BleLogDirection.INFO,
+                "WORKOUT",
+                "Слоты в памяти часов: активных=${enabledSlots.size} ($enabledSlots), новых=${newSlots.size} ($newSlots)"
+            )
+
+            val targetSlots = when {
+                downloadAllSlots -> enabledSlots
+                newSlots.isNotEmpty() -> newSlots
+                enabledSlots.isNotEmpty() -> {
+                    appendLog(
+                        BleLogDirection.INFO,
+                        "WORKOUT",
+                        "Все активные слоты уже помечены как выгруженные — проверяем ${enabledSlots.size} слотов против локального кэша (сначала свежие)"
+                    )
+                    enabledSlots
+                }
+                else -> emptyList()
+            }
+
+            if (targetSlots.isEmpty()) {
+                _workoutTransferState.value = WorkoutTransferState(
+                    isRunning = false,
+                    progressPercent = 100,
+                    statusText = "В памяти часов нет сохранённых тренировок"
+                )
+                return@runCatching emptyList()
+            }
+
+            // 5. Read 256-byte headers for each target slot (cat=30, non-sector)
+            val headerEntries = mutableListOf<ActivityLogProtocol.WorkoutSlotHeaderEntry>()
+            targetSlots.forEachIndexed { idx, slotBit ->
+                _workoutTransferState.update {
+                    it.copy(
+                        progressPercent = 5 + ((idx + 1) * 10 / targetSlots.size.coerceAtLeast(1)),
+                        currentSlotIndex = idx + 1,
+                        totalSlotsToDownload = targetSlots.size,
+                        statusText = "Чтение заголовка слота #$slotBit (${idx + 1}/${targetSlots.size})..."
+                    )
+                }
+                val headerBytes = receiveActivityLogTransfer(
+                    eventChannel = eventChannel,
+                    category = ActivityLogProtocol.CATEGORY_HEADER,
+                    address = ActivityLogProtocol.headerAddressForSlot(slotBit),
+                    length = ActivityLogProtocol.HEADER_LENGTH,
+                    oneDataSize = ActivityLogProtocol.ONE_DATA_SIZE_HEADER,
+                    useSector = false,
+                    sectorSize = ActivityLogProtocol.HEADER_LENGTH
+                )
+                val pointers = ActivityLogProtocol.parseHeaderPointers(slotBit, headerBytes)
+                val startDt = ActivityLog3515Decoder.parseHeaderDateTime7(headerBytes, 33)
+                headerEntries.add(
+                    ActivityLogProtocol.WorkoutSlotHeaderEntry(
+                        slotBit = slotBit,
+                        headerBytes = headerBytes,
+                        pointers = pointers,
+                        sortKey = ActivityLogProtocol.headerSortKey(slotBit, headerBytes)
+                    )
+                )
+                appendLog(
+                    BleLogDirection.INFO,
+                    "WORKOUT",
+                    "Слот #$slotBit: start=${startDt ?: "?"}, log=${pointers.totalLogDataSize} Б @ 0x${
+                        String.format(Locale.US, "%x", pointers.firstLogDataAddress)
+                    }, lap=${pointers.totalLapDataSize} Б @ 0x${
+                        String.format(Locale.US, "%x", pointers.firstLapDataAddress)
+                    }"
+                )
+            }
+
+            // Sort NEWEST FIRST so today's workouts always download in the first 5-10 seconds
+            headerEntries.sortByDescending { it.sortKey }
+            val entriesToDownload = ActivityLogProtocol.planWorkoutDownloads(
+                headers = headerEntries,
+                downloadAllSlots = downloadAllSlots,
+                isAlreadyCached = { entry ->
+                    workoutStorage.hasCompleteBundle(
+                        slotBit = entry.slotBit,
+                        headerBytes = entry.headerBytes,
+                        expectedLogBytes = entry.pointers.totalLogDataSize,
+                        expectedLapBytes = entry.pointers.totalLapDataSize
+                    )
+                }
+            )
+            val inspectedCount = if (downloadAllSlots) {
+                headerEntries.size
+            } else {
+                minOf(headerEntries.size, ActivityLogProtocol.MAX_NEW_WORKOUTS_PER_BATCH)
+            }
+            val skippedCachedCount = (inspectedCount - entriesToDownload.size).coerceAtLeast(0)
+            if (skippedCachedCount > 0) {
+                appendLog(
+                    BleLogDirection.INFO,
+                    "WORKOUT",
+                    "Кэш тренировок: пропущено уже сохранённых слотов: $skippedCachedCount, к скачиванию (сначала новые): ${entriesToDownload.size}"
+                )
+            }
+
+            if (entriesToDownload.isEmpty()) {
+                val statusMsg = if (skippedCachedCount > 0) {
+                    "Все актуальные тренировки уже сохранены локально ($skippedCachedCount в кэше)"
+                } else {
+                    "Новых тренировок для скачивания не найдено"
+                }
+                _workoutTransferState.value = WorkoutTransferState(
+                    isRunning = false,
+                    progressPercent = 100,
+                    statusText = statusMsg,
+                    currentSlotIndex = skippedCachedCount,
+                    totalSlotsToDownload = skippedCachedCount
+                )
+                return@runCatching emptyList()
+            }
+
+            val grandTotalBytes = entriesToDownload.sumOf {
+                it.pointers.totalLogDataSize + it.pointers.totalLapDataSize
+            }.coerceAtLeast(1L)
+            var downloadedTotalBytes = 0L
+
+            // 6. Download telemetry (cat=31) and lap (cat=32) linked flash blocks newest-first
+            entriesToDownload.forEachIndexed { idx, entry ->
+                val slotBit = entry.slotBit
+                val pointers = entry.pointers
+
+                val logBytes = if (pointers.totalLogDataSize > 0L) {
+                    downloadLinkedFlashBlocks(
+                        eventChannel = eventChannel,
+                        category = ActivityLogProtocol.CATEGORY_LOG_DATA,
+                        firstAddress = pointers.firstLogDataAddress,
+                        totalExpectedBytes = pointers.totalLogDataSize,
+                        sectorSize = sectorSize,
+                        slotIndex = idx + 1,
+                        totalSlots = entriesToDownload.size,
+                        slotBit = slotBit,
+                        phaseLabel = "телеметрия",
+                        baseDownloadedBytes = downloadedTotalBytes,
+                        grandTotalBytes = grandTotalBytes
+                    ) { added ->
+                        downloadedTotalBytes += added
+                    }
+                } else {
+                    ByteArray(0)
+                }
+
+                val lapBytes = if (pointers.totalLapDataSize > 0L) {
+                    downloadLinkedFlashBlocks(
+                        eventChannel = eventChannel,
+                        category = ActivityLogProtocol.CATEGORY_LAP_DATA,
+                        firstAddress = pointers.firstLapDataAddress,
+                        totalExpectedBytes = pointers.totalLapDataSize,
+                        sectorSize = sectorSize,
+                        slotIndex = idx + 1,
+                        totalSlots = entriesToDownload.size,
+                        slotBit = slotBit,
+                        phaseLabel = "круги",
+                        baseDownloadedBytes = downloadedTotalBytes,
+                        grandTotalBytes = grandTotalBytes
+                    ) { added ->
+                        downloadedTotalBytes += added
+                    }
+                } else {
+                    ByteArray(0)
+                }
+
+                // NON-DESTRUCTIVE: do NOT send ConvoyData.createFromLogStatusManager (kind=7)!
+                val saved = workoutStorage.saveWorkoutBundle(
+                    slotBit = slotBit,
+                    headerBytes = entry.headerBytes,
+                    dataBytes = logBytes.takeIf { it.isNotEmpty() },
+                    lapBytes = lapBytes.takeIf { it.isNotEmpty() }
+                )
+                savedBundles.add(saved)
+                _savedWorkoutDumps.value = workoutStorage.listBundles()
+                appendLog(
+                    BleLogDirection.INFO,
+                    "WORKOUT",
+                    "Сохранён дамп ${saved.dumpId}: header=${saved.headerSizeBytes} Б, data=${saved.dataSizeBytes} Б, lap=${saved.lapSizeBytes} Б"
+                )
+            }
+
+            val doneText = if (skippedCachedCount > 0) {
+                "Загружено новых: ${savedBundles.size}, пропущено из кэша: $skippedCachedCount (память часов не очищалась)"
+            } else {
+                "Загружено тренировок: ${savedBundles.size} (память часов не очищалась)"
+            }
+            _workoutTransferState.value = WorkoutTransferState(
+                isRunning = false,
+                progressPercent = 100,
+                statusText = doneText,
+                currentSlotIndex = savedBundles.size,
+                totalSlotsToDownload = entriesToDownload.size,
+                receivedBytes = downloadedTotalBytes,
+                expectedTotalBytes = grandTotalBytes
+            )
+            savedBundles
+        } catch (t: Throwable) {
+            hadError = true
+            if (transport.isConnected.value && sessionOpened) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        writeConvoy(LifelogProtocol.convoyFailReason(noIssue = false))
+                    }
+                    // Match Casio WatchDataForQW3515LogReceiver.startCloseSequence (line 2101):
+                    // wait 3s so watch halts flash air-data streaming before restoring connection
+                    // parameters and sending DRSP(cmd=3, cat=28).
+                    delay(CLOSE_SEQUENCE_ERROR_DELAY_MS)
+                    drainEventChannel(eventChannel)
+                }
+            }
+            throw t
+        } finally {
+            if (transport.isConnected.value && cccsEnabled) {
+                withContext(NonCancellable) {
+                    if (changedConnParam) {
+                        runCatching {
+                            writeConvoy(LifelogProtocol.convoyConnectionParameterNotChange())
+                            runCatching {
+                                awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CONNECTION_PARAMETER, 2_000L)
+                            }
+                            writeConvoy(LifelogProtocol.convoyConnectionParameterFinish())
+                            runCatching {
+                                awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CONNECTION_PARAMETER, 2_000L)
+                            }
+                        }
+                    }
+                    if (sessionOpened) {
+                        runCatching {
+                            val closeCmd = if (hadError) {
+                                ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION
+                            } else {
+                                ActivityLogProtocol.DRSP_CMD_END_TRANSACTION
+                            }
+                            writeDrsp(
+                                ActivityLogProtocol.encodeDrsp(
+                                    command = closeCmd,
+                                    category = ActivityLogProtocol.CATEGORY_SESSION
+                                )
+                            )
+                        }
+                    }
+                    runCatching {
+                        transport.setNotificationEnabled(
+                            CasioUuids.CASIO_WATCH_FEATURES_SERVICE,
+                            CasioUuids.CASIO_CONVOY,
+                            enabled = false
+                        )
+                    }
+                    runCatching {
+                        transport.setNotificationEnabled(
+                            CasioUuids.CASIO_WATCH_FEATURES_SERVICE,
+                            CasioUuids.CASIO_DATA_REQUEST_SP,
+                            enabled = false
+                        )
+                    }
+                }
+            }
+            collectorJob.cancel()
+            eventChannel.close()
+        }
+    }.onFailure { err ->
+        appendLog(BleLogDirection.ERROR, "WORKOUT", "Сбой выгрузки тренировок: ${err.message}")
+        _workoutTransferState.update {
+            it.copy(
+                isRunning = false,
+                statusText = "Ошибка: ${err.message ?: "сбой передачи"}",
+                lastError = err.message
+            )
+        }
+    }
+
+    private suspend fun downloadLinkedFlashBlocks(
+        eventChannel: Channel<GattNotification>,
+        category: Byte,
+        firstAddress: Int,
+        totalExpectedBytes: Long,
+        sectorSize: Int,
+        slotIndex: Int,
+        totalSlots: Int,
+        slotBit: Int,
+        phaseLabel: String,
+        baseDownloadedBytes: Long,
+        grandTotalBytes: Long,
+        onBlockBytesAdded: (Long) -> Unit
+    ): ByteArray {
+        val output = ByteArrayOutputStream()
+        var accumulatedEnabled = 0L
+        var currentAddress = firstAddress
+        val visitedAddresses = HashSet<Int>()
+        var blockCounter = 0
+
+        while (accumulatedEnabled < totalExpectedBytes && blockCounter < MAX_LINKED_FLASH_BLOCKS) {
+            if (!visitedAddresses.add(currentAddress)) {
+                appendLog(
+                    BleLogDirection.WARN,
+                    "WORKOUT",
+                    "Обнаружен повтор адреса блока 0x${String.format(Locale.US, "%x", currentAddress)} (cat=$category) — остановка цепочки"
+                )
+                break
+            }
+            blockCounter++
+
+            val blockBytes = receiveActivityLogTransfer(
+                eventChannel = eventChannel,
+                category = category,
+                address = currentAddress,
+                length = ActivityLogProtocol.FLASH_BLOCK_LENGTH,
+                oneDataSize = ActivityLogProtocol.ONE_DATA_SIZE_BLOCK,
+                useSector = true,
+                sectorSize = sectorSize,
+                hasNextBlockPredicate = { rawBlock ->
+                    val parser = ActivityLogProtocol.BlockDataParser(rawBlock)
+                    (accumulatedEnabled + parser.enabledSize) < totalExpectedBytes && parser.hasNextBlock
+                }
+            )
+
+            val parser = ActivityLogProtocol.BlockDataParser(blockBytes)
+            val enabledData = parser.enabledData()
+            output.write(enabledData)
+            accumulatedEnabled += enabledData.size
+            onBlockBytesAdded(enabledData.size.toLong())
+
+            val liveTotal = baseDownloadedBytes + accumulatedEnabled
+            val pct = (15 + ((liveTotal * 84L) / grandTotalBytes.coerceAtLeast(1L))).toInt().coerceIn(15, 99)
+            _workoutTransferState.update {
+                it.copy(
+                    progressPercent = pct,
+                    currentSlotIndex = slotIndex,
+                    totalSlotsToDownload = totalSlots,
+                    receivedBytes = liveTotal,
+                    expectedTotalBytes = grandTotalBytes,
+                    statusText = "Слот #$slotBit ($slotIndex/$totalSlots): $phaseLabel • $accumulatedEnabled/$totalExpectedBytes Б ($pct%)"
+                )
+            }
+
+            if (accumulatedEnabled >= totalExpectedBytes || !parser.hasNextBlock) {
+                break
+            }
+            currentAddress = parser.nextBlockAddress
+        }
+
+        val allEnabled = output.toByteArray()
+        val targetLen = totalExpectedBytes.coerceAtMost(allEnabled.size.toLong()).toInt()
+        return if (targetLen in 0 until allEnabled.size) {
+            allEnabled.copyOf(targetLen)
+        } else {
+            allEnabled
+        }
+    }
+
+    /**
+     * Executes a single `WatchDataForQW3515LogReceiver.startReceiveData` sub-transaction
+     * for `cat = 29, 30, 31, 32` with CRC16 verification, sector restart retries, and
+     * exact `hasNextBlock` transition semantics.
+     */
+    private suspend fun receiveActivityLogTransfer(
+        eventChannel: Channel<GattNotification>,
+        category: Byte,
+        address: Int,
+        length: Int,
+        oneDataSize: Int,
+        useSector: Boolean,
+        sectorSize: Int,
+        hasNextBlockPredicate: (ByteArray) -> Boolean = { false }
+    ): ByteArray {
+        writeDrsp(
+            ActivityLogProtocol.encodeDrsp(
+                command = ActivityLogProtocol.DRSP_CMD_START_TRANSACTION,
+                category = category,
+                address = address,
+                length = length
+            )
+        )
+
+        var accumulator: ActivityLogProtocol.ActivityLogReceiveAccumulator? = null
+        var mismatchCrcCount = 0
+        var mismatchSectorCount = 0
+        var mismatchSizeCount = 0
+        var waitingRestart = false
+
+        while (true) {
+            val event = receiveWithTimeout(
+                eventChannel,
+                LIFELOG_WAIT_MS,
+                "cat=$category @ 0x${String.format(Locale.US, "%x", address)}"
+            )
+            when (event.characteristicUuid) {
+                CasioUuids.CASIO_DATA_REQUEST_SP -> {
+                    val msg = ActivityLogProtocol.decodeDrsp(event.value)
+                    when (msg.command) {
+                        ActivityLogProtocol.DRSP_CMD_START_TRANSACTION -> {
+                            waitingRestart = false
+                            accumulator = ActivityLogProtocol.ActivityLogReceiveAccumulator(
+                                totalLength = length,
+                                sectorSize = if (useSector) sectorSize else length,
+                                oneDataSize = oneDataSize,
+                                useSector = useSector,
+                                crcCalculator = crcCalculator
+                            )
+                        }
+
+                        ActivityLogProtocol.DRSP_CMD_RESTART_SECTOR -> {
+                            val acc = accumulator ?: error("RESTART_SECTOR без активного буфера (cat=$category)")
+                            waitingRestart = false
+                            acc.onRestartSector()
+                        }
+
+                        ActivityLogProtocol.DRSP_CMD_CONFIRMATION_SECTOR_END -> {
+                            val acc = accumulator ?: error("SECTOR_END без активного буфера (cat=$category)")
+                            if (!acc.onSectorEnd()) {
+                                mismatchSectorCount++
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_CONFIRMATION_SECTOR_FAIL, category))
+                                if (mismatchSectorCount >= 2) {
+                                    error("Ошибка размера сектора (cat=$category)")
+                                }
+                                waitingRestart = true
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_RESTART_SECTOR, category))
+                            } else {
+                                mismatchCrcCount = 0
+                                mismatchSectorCount = 0
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_CONFIRMATION_SECTOR_END, category))
+                                if (acc.isReceivedAllData) {
+                                    val blockData = acc.allData()
+                                    if (useSector && hasNextBlockPredicate(blockData)) {
+                                        // Casio moves straight to the next block without cmd=4 when hasNextBlock is true
+                                        return blockData
+                                    }
+                                    writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_END_TRANSACTION, category))
+                                    return blockData
+                                }
+                            }
+                        }
+
+                        ActivityLogProtocol.DRSP_CMD_CONFIRMATION_ALL_DATA -> {
+                            val acc = accumulator ?: error("CONFIRMATION_ALL_DATA без буфера (cat=$category)")
+                            if (!acc.isSectorEnd) {
+                                acc.onSectorEnd()
+                            }
+                            if (acc.isReceivedAllData) {
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_CONFIRMATION_ALL_DATA, category))
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_END_TRANSACTION, category))
+                                return acc.allData()
+                            } else {
+                                if (useSector) {
+                                    error("Неполный блок данных (cat=$category, получено ${acc.receivedBytesCount}/$length)")
+                                }
+                                mismatchSizeCount++
+                                if (mismatchSizeCount >= 2) {
+                                    error("Несовпадение размера данных (cat=$category, получено ${acc.receivedBytesCount}/$length)")
+                                }
+                                waitingRestart = true
+                                accumulator = null
+                                writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION, category))
+                                writeDrsp(
+                                    ActivityLogProtocol.encodeDrsp(
+                                        command = ActivityLogProtocol.DRSP_CMD_START_TRANSACTION,
+                                        category = category,
+                                        address = address,
+                                        length = length
+                                    )
+                                )
+                            }
+                        }
+
+                        ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION -> {
+                            error("Часы прервали передачу (ABORT, cat=$category)")
+                        }
+                    }
+                }
+
+                CasioUuids.CASIO_CONVOY -> {
+                    val data = event.value
+                    val kind = data.firstOrNull() ?: continue
+                    when (kind) {
+                        LifelogProtocol.CONVOY_KIND_AIR_DATA -> {
+                            if (waitingRestart) continue
+                            val acc = accumulator ?: continue
+                            val fragment = data.copyOfRange(1, data.size)
+                            when (acc.onAirDataFragment(fragment)) {
+                                ActivityLogProtocol.ReceiveChunkResult.NEED_MORE_DATA,
+                                ActivityLogProtocol.ReceiveChunkResult.CRC_OK -> Unit
+
+                                ActivityLogProtocol.ReceiveChunkResult.CRC_NG,
+                                ActivityLogProtocol.ReceiveChunkResult.OVERFLOW -> {
+                                    mismatchCrcCount++
+                                    appendLog(
+                                        BleLogDirection.WARN,
+                                        "WORKOUT",
+                                        "Ошибка CRC (cat=$category, попытка $mismatchCrcCount/2)"
+                                    )
+                                    if (mismatchCrcCount >= 2) {
+                                        error("Повторная ошибка CRC при чтении cat=$category")
+                                    }
+                                    waitingRestart = true
+                                    if (useSector) {
+                                        writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_RESTART_SECTOR, category))
+                                    } else {
+                                        accumulator = null
+                                        writeDrsp(ActivityLogProtocol.encodeDrsp(ActivityLogProtocol.DRSP_CMD_ABORT_TRANSACTION, category))
+                                        writeDrsp(
+                                            ActivityLogProtocol.encodeDrsp(
+                                                command = ActivityLogProtocol.DRSP_CMD_START_TRANSACTION,
+                                                category = category,
+                                                address = address,
+                                                length = length
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        LifelogProtocol.CONVOY_KIND_FAIL_REASON -> {
+                            val code = data.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
+                            error("Часы прервали передачу cat=$category (failReason=$code)")
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1402,13 +2185,16 @@ class CasioBleManager(
         error("Таймаут на этапе: $stage")
     }
 
-    private fun describeStartStateError(reason: Byte): String = when (reason) {
-        LifelogProtocol.START_REASON_LOW_BATTERY -> "Низкий заряд батареи часов"
-        LifelogProtocol.START_REASON_LOW_TEMPERATURE -> "Слишком низкая температура часов"
-        LifelogProtocol.START_REASON_FLASH_NOT_ERASED -> "Флеш-память часов не готова"
-        LifelogProtocol.START_REASON_BUSY -> "Часы заняты другой операцией"
-        else -> "Часы отклонили старт Lifelog (reason=$reason)"
+    private fun drainEventChannel(channel: Channel<GattNotification>): Int {
+        var count = 0
+        while (channel.tryReceive().isSuccess) {
+            count++
+        }
+        return count
     }
+
+    private fun describeStartStateError(reason: Byte): String =
+        LifelogProtocol.describeStartStateError(reason)
 
     private fun isCurrentlyConnected(): Boolean =
         transport.isConnected.value && _connectionSnapshot.value.phase == ConnectionPhase.CONNECTED
@@ -1436,6 +2222,14 @@ class CasioBleManager(
                 connectedDevice = prev.connectedDevice
             )
         }
+    }
+
+    fun appendSyncLog(
+        direction: BleLogDirection,
+        tag: String,
+        summary: String
+    ) {
+        appendLog(direction = direction, tag = tag, summary = summary)
     }
 
     private fun appendLog(
@@ -1471,8 +2265,13 @@ class CasioBleManager(
     companion object {
         private const val MAX_LOG_ENTRIES = 200
         private const val LIFELOG_WAIT_MS = 10_000L
+        private const val PRE_START_NOTIFICATION_DRAIN_DELAY_MS = 150L
+        private const val START_STATE_RETRY_DELAY_MS = 3_000L
+        private const val CLOSE_SEQUENCE_ERROR_DELAY_MS = 3_000L
+        private const val MAX_START_STATE_RETRIES = 5
         private const val NOTIFICATION_CHUNK_INTERVAL_MS = 40L
         private const val NOTIFICATION_ACTION_GAP_MS = 250L
         private const val AUTO_CONNECT_FAILURE_COOLDOWN_MS = 10_000L
+        private const val MAX_LINKED_FLASH_BLOCKS = 4096
     }
 }

@@ -71,4 +71,13 @@ class LifelogProtocolTest {
         val result = accumulator.onAirDataFragment(corruptedWireBlock)
         assertEquals(LifelogProtocol.SectorReceiveResult.CRC_NG, result)
     }
+
+    @Test
+    fun describeStartStateError_returnsActionableMessageForLowBusy() {
+        val message = LifelogProtocol.describeStartStateError(LifelogProtocol.START_REASON_LOW_BUSY)
+        assertEquals(
+            "Часы заняты (код 4): выйдите на главный экран времени на часах и повторите через 5 сек",
+            message
+        )
+    }
 }

@@ -55,6 +55,31 @@ data class LifelogTransferState(
     val lastError: String? = null
 )
 
+data class WorkoutDumpSummary(
+    val dumpId: String,
+    val slotBit: Int,
+    val headerFileName: String,
+    val headerSizeBytes: Long,
+    val dataSizeBytes: Long,
+    val lapSizeBytes: Long,
+    val timestampMillis: Long,
+    val previewHex: String
+) {
+    val totalSizeBytes: Long
+        get() = headerSizeBytes + dataSizeBytes + lapSizeBytes
+}
+
+data class WorkoutTransferState(
+    val isRunning: Boolean = false,
+    val progressPercent: Int = 0,
+    val statusText: String = "Готово к выгрузке тренировок",
+    val currentSlotIndex: Int = 0,
+    val totalSlotsToDownload: Int = 0,
+    val receivedBytes: Long = 0L,
+    val expectedTotalBytes: Long = 0L,
+    val lastError: String? = null
+)
+
 data class WatchConnectionSnapshot(
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     val statusMessage: String = "Не подключено",

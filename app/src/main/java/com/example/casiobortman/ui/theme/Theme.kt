@@ -1,57 +1,58 @@
 package com.example.casiobortman.ui.theme
 
-import android.app.Activity
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
+private val ZoroDarkColorScheme = darkColorScheme(
+    primary = ZoroEmerald,
+    onPrimary = Color(0xFF061B10),
+    primaryContainer = Color(0xFF13442C),
+    onPrimaryContainer = Color(0xFFBDF5D5),
+
+    secondary = KatanaGold,
+    onSecondary = Color(0xFF241A03),
+    secondaryContainer = Color(0xFF3C2E10),
+    onSecondaryContainer = Color(0xFFFFE7A8),
+
+    tertiary = EnmaRemViolet,
+    onTertiary = Color(0xFF1E1038),
+    tertiaryContainer = Color(0xFF2D1E52),
+    onTertiaryContainer = Color(0xFFE4D6FF),
+
+    background = Color.Transparent,
+    onBackground = IvoryTextPrimary,
+
+    surface = ZoroFrostedCard,
+    onSurface = IvoryTextPrimary,
+    surfaceVariant = ZoroFrostedSurfaceInner,
+    onSurfaceVariant = IvoryTextSecondary,
+    surfaceContainerLowest = ZoroFrostedCard,
+    surfaceContainerLow = ZoroFrostedCard,
+    surfaceContainer = ZoroFrostedCardElevated,
+    surfaceContainerHigh = ZoroDialogSurface,
+    surfaceContainerHighest = Color(0xEB151E2E),
+
+    outline = KatanaGoldBorder,
+    outlineVariant = Color(0x333A4A63),
+
+    error = CrimsonSashRed,
+    onError = Color(0xFF2A0505),
+    errorContainer = Color(0x595C1616),
+    onErrorContainer = Color(0xFFFFDAD6)
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
-
-    /* Other default colors to override
-    background = Color(0xFFFFFBFE),
-    surface = Color(0xFFFFFBFE),
-    onPrimary = Color.White,
-    onSecondary = Color.White,
-    onTertiary = Color.White,
-    onBackground = Color(0xFF1C1B1F),
-    onSurface = Color(0xFF1C1B1F),
-    */
-)
-
+/**
+ * Forces the dark Roronoa Zoro theme consistently across all Android versions so Material dynamic
+ * wallpaper colors never clash with the Zoro wallpaper and Casio Life Log visualizations.
+ */
 @Composable
 fun CasioBortmanTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is available on Android 12+
-    dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = ZoroDarkColorScheme,
         typography = Typography,
         content = content
     )

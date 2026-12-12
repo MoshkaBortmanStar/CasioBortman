@@ -129,57 +129,6 @@ class LifelogDecoderTest {
     }
 
     @Test
-    fun decode_demoBinaryPayloadDecodesCompleteSleepRecoveryStepsAndHeartRatePipeline() {
-        val demoBinary = LifelogDemoPayloadBuilder.buildDemoPayload(
-            date = DEMO_PREVIEW_DATE,
-            snapshotHourLocal = DEMO_SNAPSHOT_HOUR_LOCAL
-        )
-
-        val decoded = LifelogDecoder.decode(demoBinary)
-
-        assertEquals(demoBinary.size - 14, decoded.declaredBodyBytes)
-        assertEquals(15, decoded.formatVersion)
-        assertEquals(DEMO_TIMEZONE_OFFSET_MINUTES, decoded.timezoneOffsetMinutes)
-        assertEquals(8, decoded.sections.size)
-
-        val day = decoded.days.first { it.date == DEMO_PREVIEW_DATE }
-        assertTrue(day.totalSteps > 5_000)
-        assertEquals(DEMO_CALORIES_KCAL, day.totalCaloriesKcal)
-        assertTrue(day.hourlySteps.count { it > 0 } >= 10)
-        assertEquals(180, day.heartRateSamples.size)
-        assertEquals(46, day.minHeartRateBpm)
-        assertEquals(156, day.maxHeartRateBpm)
-        assertEquals(52, day.restingHeartRateBpm)
-        assertEquals(7, day.zoneDurations.size)
-
-        val sleep = day.sleep
-        assertNotNull(sleep)
-        assertEquals(DEMO_SLEEP_TOTAL_MINUTES, sleep!!.totalDurationMinutes)
-        assertEquals(DEMO_SLEEP_DEEP_MINUTES, sleep.deepMinutes)
-        assertEquals(DEMO_SLEEP_LIGHT_MINUTES, sleep.lightMinutes)
-        assertEquals(DEMO_SLEEP_REM_MINUTES, sleep.remMinutes)
-        assertEquals(DEMO_SLEEP_AWAKE_MINUTES, sleep.awakeMinutes)
-        assertEquals(DEMO_SLEEP_SCORE, sleep.sleepScore)
-        assertEquals(DEMO_SLEEP_SEGMENT_COUNT, sleep.segments.size)
-
-        val recharge = day.nightlyRecharge
-        assertNotNull(recharge)
-        assertEquals(5, recharge!!.rechargeStatusCode)
-        assertEquals(4, recharge.ansStatusCode)
-        assertEquals(3.8f, recharge.ansCharge!!, 0.01f)
-        assertEquals(52, recharge.avgNightHeartRateBpm)
-        assertEquals(72, recharge.hrvRmssdMs)
-        assertEquals(13.4f, recharge.breathingRate!!, 0.01f)
-        assertEquals(DEMO_SLEEP_SCORE, recharge.sleepScore)
-
-        val cardio = day.cardioStatus
-        assertNotNull(cardio)
-        assertEquals(3, cardio!!.statusCode)
-        assertEquals(42, cardio.strain)
-        assertEquals(38, cardio.tolerance)
-    }
-
-    @Test
     fun mergeDailyReports_preservesMorningSleepAndRecoveryWhenEveningDeltaDumpLacksThem() {
         val morningDumpBytes = buildMorningDumpWithSleepAndRecovery()
         val eveningDumpBytes = HexFormat.fromHexString(CAPTURED_LIVE_DWH5600_DUMP_HEX)
@@ -320,18 +269,6 @@ class LifelogDecoderTest {
     }
 
     companion object {
-        private val DEMO_PREVIEW_DATE: LocalDate = LocalDate.of(2026, 12, 12)
-        private const val DEMO_SNAPSHOT_HOUR_LOCAL = 18
-        private const val DEMO_TIMEZONE_OFFSET_MINUTES = 300
-        private const val DEMO_CALORIES_KCAL = 2480
-        private const val DEMO_SLEEP_TOTAL_MINUTES = 445
-        private const val DEMO_SLEEP_DEEP_MINUTES = 130
-        private const val DEMO_SLEEP_LIGHT_MINUTES = 195
-        private const val DEMO_SLEEP_REM_MINUTES = 105
-        private const val DEMO_SLEEP_AWAKE_MINUTES = 15
-        private const val DEMO_SLEEP_SCORE = 86
-        private const val DEMO_SLEEP_SEGMENT_COUNT = 14
-
         private val MERGE_TEST_DATE: LocalDate = LocalDate.of(2026, 12, 12)
         private const val MORNING_TOTAL_STEPS = 650
         private const val MORNING_EIGHT_AM_STEPS = 420

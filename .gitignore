@@ -1,10 +1,15 @@
 *.iml
-.gradle
+.gradle/
+.kotlin/
+local.properties
 /local.properties
 .idea/
 .DS_Store
+build/
 /build
+app/build/
 /captures
 .externalNativeBuild
 .cxx
-local.properties
+*.jks
+*.keystore
