@@ -1,0 +1,5 @@
+# Preserve JNI class and native symbol binding for libcrc_api.so
+-keep class jp.co.casio.crc.CalcCrcApi {
+    private static native int nCrc(int, byte[]);
+    public static int crc(int, byte[]);
+}
