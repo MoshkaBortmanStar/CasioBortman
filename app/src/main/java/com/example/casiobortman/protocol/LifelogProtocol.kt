@@ -38,6 +38,22 @@ object LifelogProtocol {
     const val START_REASON_BUSY: Byte = START_REASON_LOW_BUSY
     const val START_REASON_IN_PREPARATION: Byte = 7
 
+    // Multi-chunk morning backlog drain settings (mirrors WatchDataForQW3515LifelogReceiver restart)
+    const val LIFELOG_BACKLOG_DRAIN_THRESHOLD_BYTES: Int = 450
+    const val LIFELOG_MULTI_CHUNK_DELAY_MS: Long = 1_200L
+    const val LIFELOG_MAX_PASSES: Int = 4
+
+    /**
+     * In Casio's `WatchDataForQW3515LifelogReceiver` (line 387), `startReason` 1 or 2 signals
+     * that the watch has no further Lifelog backlog to transmit on a follow-up `cat=46` pass.
+     */
+    fun isNoMoreDataStartReason(reason: Byte): Boolean =
+        reason == START_REASON_LOW_BATTERY || reason == START_REASON_LOW_TEMPERATURE
+
+    fun shouldContinueLifelogDrain(completedPass: Int, lastPayloadBytes: Int): Boolean =
+        completedPass in 1 until LIFELOG_MAX_PASSES &&
+            lastPayloadBytes >= LIFELOG_BACKLOG_DRAIN_THRESHOLD_BYTES
+
     fun describeStartStateError(reason: Byte): String = when (reason) {
         START_REASON_LOW_BATTERY -> "Низкий заряд батареи часов"
         START_REASON_LOW_TEMPERATURE -> "Слишком низкая температура часов"

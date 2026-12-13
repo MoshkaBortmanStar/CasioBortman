@@ -19,7 +19,12 @@ class LifelogDumpStorage(context: Context) {
             dumpDir.mkdirs()
         }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMillis))
-        val file = File(dumpDir, "lifelog_$stamp.bin")
+        var file = File(dumpDir, "lifelog_$stamp.bin")
+        var suffix = 2
+        while (file.exists()) {
+            file = File(dumpDir, "lifelog_${stamp}_$suffix.bin")
+            suffix++
+        }
         file.writeBytes(bytes)
         return toSummary(file, bytes)
     }

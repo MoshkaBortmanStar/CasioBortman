@@ -803,7 +803,13 @@ class CasioBleManager(
     /**
      * Executes the QW3515 / DW-H5600 Lifelog download state machine (`CATEGORIES_LIFELOG = 46`)
      * over `CASIO_DATA_REQUEST_SP` (`26eb0023`) and `CASIO_CONVOY` (`26eb0024`), verifying every
-     * <=512-byte block with `CalcCrcApi.crc` and saving the decoded `.bin` file to `filesDir/lifelog_dumps/`.
+     * <=512-byte block with `CalcCrcApi.crc` and saving each downloaded `.bin` chunk to
+     * `filesDir/lifelog_dumps/`.
+     *
+     * Mirrors `WatchDataForQW3515LifelogReceiver`'s multi-pass restart (`mIsRestartLoadLifelog`):
+     * when a pass returns a backlog payload (`>= 450` B — e.g. overnight raw HR in chunk 1),
+     * automatically waits `1,200 ms` and performs follow-up `cat=46` passes (up to 4 total) so
+     * morning computed Sleep (`0x53`) + Nightly Recharge (`0x5A`) arrive in the same pull.
      */
     suspend fun downloadLifelog(): Result<LifelogDumpSummary> = runCatching {
         requireConnected()
@@ -818,10 +824,97 @@ class CasioBleManager(
         )
         appendLog(BleLogDirection.INFO, "LIFELOG", "Старт выгрузки Lifelog (категория 46 / 0x2e)")
 
-        // Step 1: Read UserProfile (0x45) and PhysicalSettings (0x4F) as official app does
+        // Step 1: Read UserProfile (0x45) and PhysicalSettings (0x4F) once before the drain loop
         runCatching { readAllFeature(AllFeaturesOpcode.SETTING_FOR_USER_PROFILE) }
         runCatching { readAllFeature(AllFeaturesOpcode.PHYSICAL_SETTINGS) }
 
+        val downloadedChunks = mutableListOf<LifelogDumpSummary>()
+
+        for (passIndex in 1..LifelogProtocol.LIFELOG_MAX_PASSES) {
+            if (passIndex > 1 && !isCurrentlyConnected()) {
+                appendLog(
+                    BleLogDirection.WARN,
+                    "LIFELOG",
+                    "Часы отключились перед частью $passIndex — сохраняем уже скачанные части (${downloadedChunks.size})"
+                )
+                break
+            }
+
+            when (val passResult = executeSingleLifelogPass(passIndex)) {
+                is SingleLifelogPassResult.Downloaded -> {
+                    downloadedChunks.add(passResult.summary)
+                    if (LifelogProtocol.shouldContinueLifelogDrain(passIndex, passResult.sizeBytes)) {
+                        appendLog(
+                            BleLogDirection.INFO,
+                            "LIFELOG",
+                            "Часть $passIndex содержит бэклог (${passResult.sizeBytes} Б >= ${LifelogProtocol.LIFELOG_BACKLOG_DRAIN_THRESHOLD_BYTES} Б) — ждём ${LifelogProtocol.LIFELOG_MULTI_CHUNK_DELAY_MS} мс и запрашиваем часть ${passIndex + 1}/${LifelogProtocol.LIFELOG_MAX_PASSES}..."
+                        )
+                        _lifelogState.update {
+                            it.copy(
+                                isRunning = true,
+                                statusText = "Загрузка части ${passIndex + 1}/${LifelogProtocol.LIFELOG_MAX_PASSES} (сон / Nightly Recharge)..."
+                            )
+                        }
+                        delay(LifelogProtocol.LIFELOG_MULTI_CHUNK_DELAY_MS)
+                    } else {
+                        appendLog(
+                            BleLogDirection.INFO,
+                            "LIFELOG",
+                            "Часть $passIndex завершена (${passResult.sizeBytes} Б) — дозагрузка не требуется"
+                        )
+                        break
+                    }
+                }
+
+                is SingleLifelogPassResult.NoMoreData -> {
+                    appendLog(
+                        BleLogDirection.INFO,
+                        "LIFELOG",
+                        "Часть $passIndex: данных больше нет (${passResult.reason}) — выгрузка завершена (${downloadedChunks.size} част.)"
+                    )
+                    break
+                }
+            }
+        }
+
+        val latestSummary = downloadedChunks.lastOrNull()
+            ?: error("Нет новых данных Lifelog на часах")
+        val totalDownloadedBytes = downloadedChunks.sumOf { it.sizeBytes }
+        val doneStatus = if (downloadedChunks.size > 1) {
+            "Сохранено ${downloadedChunks.size} част. ($totalDownloadedBytes Б): ${latestSummary.fileName}"
+        } else {
+            "Сохранено: ${latestSummary.fileName} (${latestSummary.sizeBytes} Б)"
+        }
+        _lifelogState.value = LifelogTransferState(
+            isRunning = false,
+            progressPercent = 100,
+            statusText = doneStatus,
+            receivedBytes = totalDownloadedBytes,
+            expectedTotalBytes = totalDownloadedBytes
+        )
+        latestSummary
+    }.onFailure { err ->
+        appendLog(BleLogDirection.ERROR, "LIFELOG", "Сбой выгрузки Lifelog: ${err.message}")
+        _lifelogState.update {
+            it.copy(
+                isRunning = false,
+                statusText = "Ошибка: ${err.message ?: "сбой передачи"}",
+                lastError = err.message
+            )
+        }
+    }
+
+    private sealed class SingleLifelogPassResult {
+        data class Downloaded(
+            val summary: LifelogDumpSummary,
+            val sizeBytes: Int
+        ) : SingleLifelogPassResult()
+
+        data class NoMoreData(val reason: String) : SingleLifelogPassResult()
+    }
+
+    private suspend fun executeSingleLifelogPass(passIndex: Int): SingleLifelogPassResult {
+        val passPrefix = if (passIndex > 1) "Часть $passIndex: " else ""
         val eventChannel = Channel<GattNotification>(Channel.UNLIMITED)
         val collectorJob = scope.launch {
             transport.notifications.collect { notification ->
@@ -838,7 +931,7 @@ class CasioBleManager(
         var cccsEnabled = false
 
         try {
-            // Step 2: Enable CCC notifications on DATA_REQUEST_SP and CONVOY
+            // Enable CCC notifications on DATA_REQUEST_SP and CONVOY
             transport.setNotificationEnabled(
                 CasioUuids.CASIO_WATCH_FEATURES_SERVICE,
                 CasioUuids.CASIO_DATA_REQUEST_SP,
@@ -851,8 +944,13 @@ class CasioBleManager(
             )
             cccsEnabled = true
 
-            // Step 3: Request START_TRANSACTION (0, 46, -1, -1) and CONVOY START_STATE
-            _lifelogState.update { it.copy(statusText = "Запрос транзакции Lifelog...") }
+            if (passIndex > 1) {
+                delay(PRE_START_NOTIFICATION_DRAIN_DELAY_MS)
+                drainEventChannel(eventChannel)
+            }
+
+            // Request START_TRANSACTION (0, 46, -1, -1) and CONVOY START_STATE
+            _lifelogState.update { it.copy(statusText = "${passPrefix}Запрос транзакции Lifelog...") }
             writeDrsp(LifelogProtocol.encodeDrspLifelog(LifelogProtocol.DRSP_CMD_START_TRANSACTION))
 
             var preparationRetries = 0
@@ -868,12 +966,14 @@ class CasioBleManager(
                             val startState = event.value.getOrNull(1) ?: (-1).toByte()
                             val reason = event.value.getOrNull(2) ?: (-1).toByte()
                             if (startState == 0.toByte()) {
-                                appendLog(BleLogDirection.INFO, "LIFELOG", "START_STATE OK — ждём DRSP START_TRANSACTION")
+                                appendLog(BleLogDirection.INFO, "LIFELOG", "${passPrefix}START_STATE OK — ждём DRSP START_TRANSACTION")
                             } else if (reason == LifelogProtocol.START_REASON_IN_PREPARATION && preparationRetries < 5) {
                                 preparationRetries++
-                                appendLog(BleLogDirection.INFO, "LIFELOG", "Часы готовят Lifelog (попытка $preparationRetries/5)...")
+                                appendLog(BleLogDirection.INFO, "LIFELOG", "${passPrefix}Часы готовят Lifelog (попытка $preparationRetries/5)...")
                                 delay(2_000L)
                                 writeConvoy(LifelogProtocol.convoyStartState())
+                            } else if (passIndex >= 2 && LifelogProtocol.isNoMoreDataStartReason(reason)) {
+                                return SingleLifelogPassResult.NoMoreData("START_STATE reason=$reason")
                             } else {
                                 error(describeStartStateError(reason))
                             }
@@ -887,6 +987,9 @@ class CasioBleManager(
                                 readyForParams = true
                             }
                             LifelogProtocol.DRSP_CMD_ABORT_TRANSACTION -> {
+                                if (passIndex >= 2) {
+                                    return SingleLifelogPassResult.NoMoreData("DRSP ABORT (нет новых данных)")
+                                }
                                 error("Часы отклонили старт Lifelog (ABORT) — возможно, нет новых данных")
                             }
                         }
@@ -894,8 +997,8 @@ class CasioBleManager(
                 }
             }
 
-            // Step 4: Negotiate CONVOY connection parameters & CURRENT_PARAMETER_2
-            _lifelogState.update { it.copy(statusText = "Согласование параметров CONVOY...") }
+            // Negotiate CONVOY connection parameters & CURRENT_PARAMETER_2
+            _lifelogState.update { it.copy(statusText = "${passPrefix}Согласование параметров CONVOY...") }
             writeConvoy(LifelogProtocol.convoyConnectionParameterNotChange())
             awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CONNECTION_PARAMETER)
 
@@ -907,9 +1010,9 @@ class CasioBleManager(
             writeConvoy(watchParam2)
             awaitConvoyKind(eventChannel, LifelogProtocol.CONVOY_KIND_CURRENT_PARAMETER_2)
 
-            // Step 5: Begin sector streaming phase
+            // Begin sector streaming phase
             transferStarted = true
-            _lifelogState.update { it.copy(statusText = "Скачивание секторов Lifelog...") }
+            _lifelogState.update { it.copy(statusText = "${passPrefix}Скачивание секторов Lifelog...") }
             writeDrsp(LifelogProtocol.encodeDrspLifelog(LifelogProtocol.DRSP_CMD_START_TRANSACTION))
 
             var currentSectorId: Byte = LifelogProtocol.INVALID_ID
@@ -926,7 +1029,7 @@ class CasioBleManager(
                     withTimeout(timeout) { eventChannel.receive() }
                 } catch (_: TimeoutCancellationException) {
                     if (waitingNextSector) {
-                        appendLog(BleLogDirection.WARN, "LIFELOG", "Повтор LOG_STATUS_MANAGER...")
+                        appendLog(BleLogDirection.WARN, "LIFELOG", "${passPrefix}Повтор LOG_STATUS_MANAGER...")
                         writeConvoy(LifelogProtocol.convoyLogStatusManagerAllZero(14))
                         receiveWithTimeout(eventChannel, LIFELOG_WAIT_MS, "ожидание следующего сектора")
                     } else {
@@ -949,7 +1052,7 @@ class CasioBleManager(
                                 appendLog(
                                     BleLogDirection.INFO,
                                     "LIFELOG",
-                                    "Сектор id=0x${String.format(Locale.US, "%02x", msg.id)}, размер=${msg.totalLength} B"
+                                    "${passPrefix}Сектор id=0x${String.format(Locale.US, "%02x", msg.id)}, размер=${msg.totalLength} B"
                                 )
                                 writeDrsp(
                                     LifelogProtocol.encodeDrspLifelog(
@@ -986,7 +1089,7 @@ class CasioBleManager(
                                         progressPercent = pct,
                                         receivedBytes = receivedTotalBytes,
                                         expectedTotalBytes = grandTotalBytes,
-                                        statusText = "Скачано $receivedTotalBytes Б ($pct%)"
+                                        statusText = "${passPrefix}Скачано $receivedTotalBytes Б ($pct%)"
                                     )
                                 }
                                 accumulator = null
@@ -1007,7 +1110,7 @@ class CasioBleManager(
                                 appendLog(
                                     BleLogDirection.INFO,
                                     "LIFELOG",
-                                    "END_TRANSACTION: всего получено $receivedTotalBytes байт"
+                                    "${passPrefix}END_TRANSACTION: всего получено $receivedTotalBytes байт"
                                 )
                                 finished = true
                             }
@@ -1042,7 +1145,7 @@ class CasioBleManager(
                                                 progressPercent = pct,
                                                 receivedBytes = liveReceived,
                                                 expectedTotalBytes = grandTotalBytes,
-                                                statusText = "CRC OK: $liveReceived Б ($pct%)"
+                                                statusText = "${passPrefix}CRC OK: $liveReceived Б ($pct%)"
                                             )
                                         }
                                     }
@@ -1069,19 +1172,12 @@ class CasioBleManager(
             val finalBytes = combinedData.toByteArray()
             val summary = lifelogStorage.saveDump(finalBytes)
             _savedDumps.value = lifelogStorage.listDumps()
-            _lifelogState.value = LifelogTransferState(
-                isRunning = false,
-                progressPercent = 100,
-                statusText = "Сохранено: ${summary.fileName} (${summary.sizeBytes} Б)",
-                receivedBytes = summary.sizeBytes,
-                expectedTotalBytes = summary.sizeBytes
-            )
             appendLog(
                 BleLogDirection.INFO,
                 "LIFELOG",
-                "Дамп сохранён: ${summary.fileName} (${summary.sizeBytes} Б), начало: ${summary.previewHex}"
+                "${passPrefix}Дамп сохранён: ${summary.fileName} (${summary.sizeBytes} Б), начало: ${summary.previewHex}"
             )
-            summary
+            return SingleLifelogPassResult.Downloaded(summary = summary, sizeBytes = finalBytes.size)
         } catch (t: Throwable) {
             if (transport.isConnected.value && transferStarted) {
                 runCatching {
@@ -1119,15 +1215,6 @@ class CasioBleManager(
             }
             collectorJob.cancel()
             eventChannel.close()
-        }
-    }.onFailure { err ->
-        appendLog(BleLogDirection.ERROR, "LIFELOG", "Сбой выгрузки Lifelog: ${err.message}")
-        _lifelogState.update {
-            it.copy(
-                isRunning = false,
-                statusText = "Ошибка: ${err.message ?: "сбой передачи"}",
-                lastError = err.message
-            )
         }
     }
 

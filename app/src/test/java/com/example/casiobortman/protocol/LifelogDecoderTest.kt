@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 class LifelogDecoderTest {
 
@@ -90,8 +91,8 @@ class LifelogDecoderTest {
         rechargePayload[3] = 12   // UTC+3
         rechargePayload[4] = 0x09
         rechargePayload[5] = 5    // rechargeStatus = Отличное
-        rechargePayload[6] = 4    // ansStatus = Выше нормы
-        rechargePayload[7] = 3    // sleepChargeStatus
+        rechargePayload[6] = 12   // nrFeedback code
+        rechargePayload[7] = 4    // ansFeedback = Выше нормы
         putFloat32Le(rechargePayload, 8, 4.2f)   // ansCharge
         rechargePayload[12] = 52  // avg night HR 52 BPM
         rechargePayload[13] = 55  // baseline HR 55 BPM
@@ -102,6 +103,7 @@ class LifelogDecoderTest {
         putFloat32Le(rechargePayload, 22, 13.5f) // breathing rate
         putFloat32Le(rechargePayload, 26, 14.0f) // baseline breathing rate
         rechargePayload[30] = 84                 // sleep score 84/100
+        rechargePayload[31] = 3                  // sleepFeedback = Usual
         writeTlvRecord(stream, LifelogDecoder.TAG_NIGHTLY_RECHARGE, rechargePayload)
 
         val decoded = LifelogDecoder.decode(stream.toByteArray())
@@ -176,6 +178,165 @@ class LifelogDecoderTest {
     }
 
     @Test
+    fun decode_realMorningSleepAndNightlyRechargeDumpExtractsAll68TransitionsAndExactWatchMetrics() {
+        val decoded = LifelogDecoder.decode(RealLifelogDumpFixtures.morningSleepAndRechargeDumpBytes())
+
+        assertEquals(2295, decoded.totalBytes)
+        assertEquals(15, decoded.formatVersion)
+        assertEquals(UTC_PLUS_FIVE_MINUTES, decoded.timezoneOffsetMinutes)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 5, 24), decoded.headerUtcTime)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 10, 24), decoded.headerLocalTime)
+        assertEquals(8, decoded.sections.size)
+
+        // Both Sleep (0x53) and Nightly Recharge (0x5A) must associate with wake-up date 2026-12-13
+        assertEquals(listOf(MORNING_WAKE_REPORT_DATE), decoded.days.map { it.date })
+        val report = decoded.days.single()
+
+        // Tag 0x53: 68 transitions (67 segments) using Polar negative codes (-2/-3/-5/-6)
+        val sleep = report.sleep
+        assertNotNull(sleep)
+        assertEquals(MORNING_WAKE_REPORT_DATE, sleep!!.date)
+        assertEquals(REAL_SLEEP_TRANSITION_COUNT, sleep.transitionCount)
+        assertEquals(REAL_SLEEP_SEGMENT_COUNT, sleep.segments.size)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 3, 39), sleep.startLocalTime)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 10, 5), sleep.endLocalTime)
+        assertEquals(REAL_SLEEP_TOTAL_MINUTES, sleep.totalDurationMinutes)   // 6h 25m
+        assertEquals(REAL_SLEEP_ACTUAL_MINUTES, sleep.actualSleepMinutes)    // 6h 05m
+        assertEquals(REAL_SLEEP_INTERRUPTED_MINUTES, sleep.awakeMinutes)     // 0h 20m
+        assertEquals(REAL_SLEEP_REM_MINUTES, sleep.remMinutes)               // 1h 45m
+        assertEquals(REAL_SLEEP_LIGHT_MINUTES, sleep.lightMinutes)           // 3h 11m
+        assertEquals(REAL_SLEEP_DEEP_MINUTES, sleep.deepMinutes)             // 1h 08m
+        assertEquals(REAL_SLEEP_SCORE, sleep.sleepScore)
+        assertEquals(3.8f, sleep.sleepContinuity!!, 0.01f)
+
+        // Verify stage ordering on key real transitions
+        assertEquals(LifelogSleepStageType.AWAKE, sleep.segments[0].stage)
+        assertEquals(30L, sleep.segments[0].durationSeconds)
+        assertEquals(LifelogSleepStageType.LIGHT, sleep.segments[1].stage)
+        assertEquals(LifelogSleepStageType.DEEP, sleep.segments[6].stage)
+        assertEquals(LifelogSleepStageType.REM, sleep.segments[10].stage)
+        assertEquals(23160L, sleep.segments.last().startOffsetSeconds + sleep.segments.last().durationSeconds)
+
+        // Tag 0x5A: Nightly Recharge with ANS Status truncated toward zero (-6.057 -> -6.0)
+        val recharge = report.nightlyRecharge
+        assertNotNull(recharge)
+        assertEquals(MORNING_WAKE_REPORT_DATE, recharge!!.date)
+        assertEquals(REAL_RECHARGE_STATUS_POOR, recharge.rechargeStatusCode)
+        assertEquals(REAL_RECHARGE_FEEDBACK_CODE, recharge.rechargeFeedbackCode)
+        assertEquals(REAL_ANS_FEEDBACK_MUCH_BELOW_USUAL, recharge.ansStatusCode)
+        assertEquals(-6.057f, recharge.ansChargeRaw!!, 0.002f)
+        assertEquals(-6.0f, recharge.ansCharge!!, 0.001f)
+        assertEquals("-6.0", LifelogDecoder.formatSignedOneDecimal(recharge.ansChargeRaw!!))
+        assertEquals(REAL_SLEEP_AVG_HR_BPM, recharge.avgNightHeartRateBpm)
+        assertEquals(REAL_SLEEP_BASELINE_HR_BPM, recharge.baselineHeartRateBpm)
+        assertEquals(REAL_AVG_HR_INTERVAL_MS, recharge.avgHrIntervalMs)
+        assertEquals(REAL_BASELINE_HR_INTERVAL_MS, recharge.baselineHrIntervalMs)
+        assertEquals(REAL_HRV_RMSSD_MS, recharge.hrvRmssdMs)
+        assertEquals(REAL_BASELINE_HRV_MS, recharge.baselineHrvMs)
+        assertEquals(13.54f, recharge.breathingRate!!, 0.02f)
+        assertEquals(13.52f, recharge.baselineBreathingRate!!, 0.02f)
+        assertEquals(REAL_SLEEP_SCORE, recharge.sleepScore)
+        assertEquals(REAL_SLEEP_FEEDBACK_USUAL, recharge.sleepChargeStatusCode)
+        assertEquals(REAL_SLEEP_TOTAL_MINUTES, recharge.sleepTotalMinutes)
+        assertEquals(REAL_SLEEP_ACTUAL_MINUTES, recharge.sleepActualMinutes)
+        assertEquals(3.8f, recharge.sleepContinuity!!, 0.01f)
+        assertEquals(5, recharge.sleepLongInterruptionsMinutes)
+        assertNull(recharge.exerciseTipCode)
+        assertEquals(13, recharge.sleepTipCode)
+        assertEquals(22, recharge.vitalityTipCode)
+    }
+
+    @Test
+    fun decode_realMorningOvernightHrChunkParsesTag73WithoutLosingSync() {
+        val decoded = LifelogDecoder.decode(RealLifelogDumpFixtures.morningOvernightHrDumpBytes())
+
+        assertEquals(6334, decoded.totalBytes)
+        assertEquals(UTC_PLUS_FIVE_MINUTES, decoded.timezoneOffsetMinutes)
+        assertEquals(7, decoded.sections.size)
+        val trace73 = decoded.sections.last()
+        assertEquals(LifelogDecoder.TAG_TRACE_395, trace73.tag)
+        assertEquals(400, trace73.totalLength)
+        assertEquals(1, trace73.recordCount)
+
+        val day = decoded.days.first { it.date == MORNING_WAKE_REPORT_DATE }
+        assertEquals(712, day.totalSteps)
+        assertEquals(979, day.totalCaloriesKcal)
+        val validBpms = day.heartRateSamples.mapNotNull { it.bpm }
+        assertEquals(REAL_OVERNIGHT_HR_VALID_COUNT, validBpms.size)
+        assertEquals(40, validBpms.min())
+        assertEquals(90, validBpms.max())
+        assertNull(day.sleep)
+        assertNull(day.nightlyRecharge)
+    }
+
+    @Test
+    fun mergeDailyReports_realMorningChunksPlusIntradayDeltaProduceComplete20261213Report() {
+        val chunk1OvernightHr = LifelogDecoder.decode(RealLifelogDumpFixtures.morningOvernightHrDumpBytes())
+            .days.first { it.date == MORNING_WAKE_REPORT_DATE }
+        val chunk2SleepAndRecharge = LifelogDecoder.decode(RealLifelogDumpFixtures.morningSleepAndRechargeDumpBytes())
+            .days.first { it.date == MORNING_WAKE_REPORT_DATE }
+        val chunk3IntradayDelta = LifelogDecoder.decode(RealLifelogDumpFixtures.morningIntradayDeltaDumpBytes())
+            .days.first { it.date == MORNING_WAKE_REPORT_DATE }
+
+        val merged = LifelogDecoder.mergeDailyReports(
+            listOf(chunk1OvernightHr, chunk2SleepAndRecharge, chunk3IntradayDelta)
+        )
+        assertNotNull(merged)
+        val fullDay = merged!!
+
+        assertEquals(MORNING_WAKE_REPORT_DATE, fullDay.date)
+        assertEquals(712, fullDay.totalSteps)
+        assertEquals(1008, fullDay.totalCaloriesKcal) // Latest intraday delta preserved
+
+        // Overnight + morning HR samples combined chronologically + 0x65/0x5e daily bounds (38..117, rest 50)
+        val validBpms = fullDay.heartRateSamples.mapNotNull { it.bpm }
+        assertTrue(validBpms.size >= REAL_OVERNIGHT_HR_VALID_COUNT + 3)
+        assertEquals(40, validBpms.min())
+        assertEquals(38, fullDay.minHeartRateBpm)
+        assertEquals(117, fullDay.maxHeartRateBpm)
+        assertEquals(50, fullDay.restingHeartRateBpm)
+
+        // Morning Sleep (0x53) & Nightly Recharge (0x5A) preserved across intraday delta
+        val sleep = fullDay.sleep
+        assertNotNull(sleep)
+        assertEquals(REAL_SLEEP_TOTAL_MINUTES, sleep!!.totalDurationMinutes)
+        assertEquals(REAL_SLEEP_ACTUAL_MINUTES, sleep.actualSleepMinutes)
+        assertEquals(REAL_SLEEP_TRANSITION_COUNT, sleep.transitionCount)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 3, 39), sleep.startLocalTime)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 10, 5), sleep.endLocalTime)
+        assertEquals(REAL_SLEEP_SCORE, sleep.sleepScore)
+
+        val recharge = fullDay.nightlyRecharge
+        assertNotNull(recharge)
+        assertEquals(-6.0f, recharge!!.ansCharge!!, 0.001f)
+        assertEquals(REAL_HRV_RMSSD_MS, recharge.hrvRmssdMs)
+        assertEquals(REAL_SLEEP_AVG_HR_BPM, recharge.avgNightHeartRateBpm)
+        assertEquals(REAL_RECHARGE_STATUS_POOR, recharge.rechargeStatusCode)
+    }
+
+    @Test
+    fun decode_realPostMidnightDumpConvertsUtcHeaderToNextLocalCalendarDate() {
+        val decoded = LifelogDecoder.decode(RealLifelogDumpFixtures.postMidnightRolloverDumpBytes())
+
+        assertEquals(UTC_PLUS_FIVE_MINUTES, decoded.timezoneOffsetMinutes)
+        assertEquals(LocalDateTime.of(2026, 12, 12, 19, 23), decoded.headerUtcTime)
+        assertEquals(LocalDateTime.of(2026, 12, 13, 0, 23), decoded.headerLocalTime)
+        assertTrue(decoded.days.any { it.date == MORNING_WAKE_REPORT_DATE })
+        assertTrue(decoded.days.any { it.date == LocalDate.of(2026, 12, 12) })
+    }
+
+    @Test
+    fun truncateToOneDecimal_truncatesTowardZeroMatchingWatchDisplay() {
+        assertEquals(-6.0f, LifelogDecoder.truncateToOneDecimal(-6.0572124f), 0.0001f)
+        assertEquals("-6.0", LifelogDecoder.formatSignedOneDecimal(-6.0572124f))
+        assertEquals(-6.0f, LifelogDecoder.truncateToOneDecimal(-6.09f), 0.0001f)
+        assertEquals(-6.1f, LifelogDecoder.truncateToOneDecimal(-6.10f), 0.0001f)
+        assertEquals(4.2f, LifelogDecoder.truncateToOneDecimal(4.2f), 0.0001f)
+        assertEquals("+4.2", LifelogDecoder.formatSignedOneDecimal(4.2f))
+        assertEquals(0.0f, LifelogDecoder.truncateToOneDecimal(-0.05f), 0.0001f)
+    }
+
+    @Test
     fun decode_truncatedInputReturnsEmptyDumpWithoutThrowing() {
         val decoded = LifelogDecoder.decode(byteArrayOf(0x00, 0x0f, 0x00))
 
@@ -225,8 +386,8 @@ class LifelogDecoderTest {
         rechargePayload[3] = 20
         rechargePayload[4] = 0x09
         rechargePayload[5] = 5
-        rechargePayload[6] = 4
-        rechargePayload[7] = 3
+        rechargePayload[6] = 12
+        rechargePayload[7] = 4
         putFloat32Le(rechargePayload, 8, 4.2f)
         rechargePayload[12] = 52
         rechargePayload[13] = 55
@@ -237,6 +398,7 @@ class LifelogDecoderTest {
         putFloat32Le(rechargePayload, 22, 13.5f)
         putFloat32Le(rechargePayload, 26, 14.0f)
         rechargePayload[30] = 84
+        rechargePayload[31] = 3
         writeTlvRecord(stream, LifelogDecoder.TAG_NIGHTLY_RECHARGE, rechargePayload)
 
         return stream.toByteArray()
@@ -270,6 +432,8 @@ class LifelogDecoderTest {
 
     companion object {
         private val MERGE_TEST_DATE: LocalDate = LocalDate.of(2026, 12, 12)
+        private val MORNING_WAKE_REPORT_DATE: LocalDate = LocalDate.of(2026, 12, 13)
+        private const val UTC_PLUS_FIVE_MINUTES = 300
         private const val MORNING_TOTAL_STEPS = 650
         private const val MORNING_EIGHT_AM_STEPS = 420
         private const val MORNING_TOTAL_CALORIES_KCAL = 520
@@ -277,6 +441,28 @@ class LifelogDecoderTest {
         private const val EVENING_TOTAL_STEPS = 2124
         private const val EVENING_TOTAL_CALORIES_KCAL = 2037
         private const val EVENING_HEART_RATE_BPM = 62
+
+        // Verified ground-truth values from physical DW-H5600-1 morning dumps (2026-12-13)
+        private const val REAL_SLEEP_TRANSITION_COUNT = 68
+        private const val REAL_SLEEP_SEGMENT_COUNT = 67
+        private const val REAL_SLEEP_TOTAL_MINUTES = 6 * 60 + 25
+        private const val REAL_SLEEP_ACTUAL_MINUTES = 6 * 60 + 5
+        private const val REAL_SLEEP_INTERRUPTED_MINUTES = 20
+        private const val REAL_SLEEP_REM_MINUTES = 1 * 60 + 45
+        private const val REAL_SLEEP_LIGHT_MINUTES = 3 * 60 + 11
+        private const val REAL_SLEEP_DEEP_MINUTES = 1 * 60 + 8
+        private const val REAL_SLEEP_SCORE = 77
+        private const val REAL_RECHARGE_STATUS_POOR = 2
+        private const val REAL_RECHARGE_FEEDBACK_CODE = 38
+        private const val REAL_ANS_FEEDBACK_MUCH_BELOW_USUAL = 1
+        private const val REAL_SLEEP_FEEDBACK_USUAL = 3
+        private const val REAL_SLEEP_AVG_HR_BPM = 49
+        private const val REAL_SLEEP_BASELINE_HR_BPM = 46
+        private const val REAL_AVG_HR_INTERVAL_MS = 1218
+        private const val REAL_BASELINE_HR_INTERVAL_MS = 1300
+        private const val REAL_HRV_RMSSD_MS = 87
+        private const val REAL_BASELINE_HRV_MS = 93
+        private const val REAL_OVERNIGHT_HR_VALID_COUNT = 223
 
         // Real 534-byte Lifelog dump downloaded from Casio G-SHOCK DW-H5600-1 on 2026-12-12 17:59 (+05:00)
         private const val CAPTURED_LIVE_DWH5600_DUMP_HEX =

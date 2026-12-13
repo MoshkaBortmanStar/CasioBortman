@@ -54,6 +54,7 @@ import com.example.casiobortman.ble.LifelogTransferState
 import com.example.casiobortman.protocol.ActivityLog3515Decoder
 import com.example.casiobortman.protocol.DecodedWorkout
 import com.example.casiobortman.protocol.LifelogDailyDigest
+import com.example.casiobortman.protocol.LifelogDecoder
 import com.example.casiobortman.protocol.LifelogNightlyRecharge
 import com.example.casiobortman.protocol.LifelogSleepSession
 import com.example.casiobortman.protocol.LifelogSleepStageType
@@ -1639,21 +1640,35 @@ private fun NightlyRechargeCard(
                 }
             }
 
-            val ansValue = nightlyRecharge.ansCharge ?: 0f
+            val ansValue = nightlyRecharge.ansCharge?.let { LifelogDecoder.truncateToOneDecimal(it) } ?: 0f
             val ansNormalized = ((ansValue + 10f) / 20f).coerceIn(0f, 1f)
-            val (ansTrend, ansStatusLabel, ansColor) = when {
-                ansValue <= -5f -> TrendDirection.DOWN to tr("Much below usual", "Намного ниже обычного") to KatanaGold
-                ansValue < -1.5f -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
-                ansValue <= 1.5f -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
-                else -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+            val (ansTrend, ansStatusLabel, ansColor) = when (nightlyRecharge.ansStatusCode) {
+                1 -> TrendDirection.DOWN to tr("Much below usual", "Намного ниже обычного") to KatanaGold
+                2 -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
+                3 -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
+                4 -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+                5 -> TrendDirection.UP to tr("Much above usual", "Намного выше обычного") to ZoroEmerald
+                else -> when {
+                    ansValue <= -5f -> TrendDirection.DOWN to tr("Much below usual", "Намного ниже обычного") to KatanaGold
+                    ansValue < -1.5f -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
+                    ansValue <= 1.5f -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
+                    else -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+                }
             }
 
             val sleepScore = nightlyRecharge.sleepScore ?: DEFAULT_SLEEP_BASELINE
             val sleepNormalized = (sleepScore.toFloat() / 100f).coerceIn(0f, 1f)
-            val (sleepTrend, sleepStatusLabel, sleepColor) = when {
-                sleepScore < DEFAULT_SLEEP_BASELINE - 6 -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
-                sleepScore <= DEFAULT_SLEEP_BASELINE + 4 -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
-                else -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+            val (sleepTrend, sleepStatusLabel, sleepColor) = when (nightlyRecharge.sleepChargeStatusCode) {
+                1 -> TrendDirection.DOWN to tr("Much below usual", "Намного ниже обычного") to KatanaGold
+                2 -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
+                3 -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
+                4 -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+                5 -> TrendDirection.UP to tr("Much above usual", "Намного выше обычного") to ZoroEmerald
+                else -> when {
+                    sleepScore < DEFAULT_SLEEP_BASELINE - 6 -> TrendDirection.DOWN to tr("Below usual", "Ниже обычного") to KatanaGold
+                    sleepScore <= DEFAULT_SLEEP_BASELINE + 4 -> TrendDirection.FLAT to tr("Usual", "Обычный") to EnmaRemViolet
+                    else -> TrendDirection.UP to tr("Above usual", "Выше обычного") to ZoroEmerald
+                }
             }
 
             Row(
@@ -1664,7 +1679,7 @@ private fun NightlyRechargeCard(
                     title = tr("ANS Status", "Статус ВНС"),
                     centerRefLabel = "0",
                     valueText = nightlyRecharge.ansCharge?.let {
-                        String.format(Locale.US, "%+.1f", it)
+                        LifelogDecoder.formatSignedOneDecimal(it)
                     } ?: "—",
                     needleFraction = ansNormalized,
                     trend = ansTrend,
@@ -2260,7 +2275,7 @@ private fun SleepHypnogramCard(
             }
 
             val totalMin = sleep.totalDurationMinutes.coerceAtLeast(1)
-            val actualSleepMin = (sleep.totalDurationMinutes - sleep.awakeMinutes).coerceAtLeast(0)
+            val actualSleepMin = sleep.actualSleepMinutes.coerceIn(0, sleep.totalDurationMinutes)
             val awakePct = ((sleep.awakeMinutes * 100f) / totalMin).roundToInt()
             val actualPct = ((actualSleepMin * 100f) / totalMin).roundToInt()
             val remPct = ((sleep.remMinutes * 100f) / totalMin).roundToInt()

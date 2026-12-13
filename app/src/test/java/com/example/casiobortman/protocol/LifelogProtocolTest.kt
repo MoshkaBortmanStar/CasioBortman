@@ -3,6 +3,7 @@ package com.example.casiobortman.protocol
 import jp.co.casio.crc.CrcCalculator
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.experimental.inv
@@ -79,5 +80,24 @@ class LifelogProtocolTest {
             "Часы заняты (код 4): выйдите на главный экран времени на часах и повторите через 5 сек",
             message
         )
+    }
+
+    @Test
+    fun multiChunkDrainPolicy_continuesOnBacklogAndStopsOnSmallDeltaOrMaxPasses() {
+        // Real morning chunk 1 (6,334 B) and chunk 2 (2,295 B) trigger follow-up passes
+        assertTrue(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 1, lastPayloadBytes = 6334))
+        assertTrue(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 2, lastPayloadBytes = 2295))
+        assertTrue(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 3, lastPayloadBytes = 450))
+
+        // Intraday small delta (< 450 B) or reaching pass cap (4) stops draining
+        assertFalse(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 1, lastPayloadBytes = 204))
+        assertFalse(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 2, lastPayloadBytes = 449))
+        assertFalse(LifelogProtocol.shouldContinueLifelogDrain(completedPass = 4, lastPayloadBytes = 2295))
+
+        // START_STATE reason 1 & 2 signal no further backlog on pass >= 2
+        assertTrue(LifelogProtocol.isNoMoreDataStartReason(1))
+        assertTrue(LifelogProtocol.isNoMoreDataStartReason(2))
+        assertFalse(LifelogProtocol.isNoMoreDataStartReason(LifelogProtocol.START_REASON_LOW_BUSY))
+        assertFalse(LifelogProtocol.isNoMoreDataStartReason(LifelogProtocol.START_REASON_IN_PREPARATION))
     }
 }

@@ -2,6 +2,7 @@ package com.example.casiobortman.sync
 
 import com.example.casiobortman.protocol.DecodedWorkout
 import com.example.casiobortman.protocol.LifelogDailyDigest
+import com.example.casiobortman.protocol.LifelogDecoder
 import com.example.casiobortman.protocol.LifelogNightlyRecharge
 import com.example.casiobortman.protocol.LifelogSleepSession
 import kotlinx.coroutines.Dispatchers
@@ -478,7 +479,7 @@ class CasioMcpSyncClient(
                 append(
                     recovery.ansCharge
                         ?.takeIf { it.isFinite() }
-                        ?.let { formatDecimal(it.toDouble()) }
+                        ?.let { formatDecimal(LifelogDecoder.truncateToOneDecimal(it).toDouble()) }
                         ?: "null"
                 )
                 append(",\"ansStatus\":").append(jsonString(recovery.ansStatusLabelRu))

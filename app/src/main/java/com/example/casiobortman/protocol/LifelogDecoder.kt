@@ -15,11 +15,19 @@ enum class LifelogSleepStageType(val labelRu: String) {
     UNKNOWN("Неизвестно");
 
     companion object {
+        /**
+         * Maps Polar/Casio QW3515 signed int32 sleep stage codes (verified in `libapp.so`)
+         * as well as legacy positive codes to [LifelogSleepStageType]:
+         * - `-2` (or `1`): Awake / Interrupted
+         * - `-3` (or `2`): REM
+         * - `-5` (or `3`): Light
+         * - `-6` (or `4`): Deep
+         */
         fun fromRawCode(code: Int): LifelogSleepStageType = when (code) {
-            1 -> AWAKE
-            2 -> REM
-            3 -> LIGHT
-            4 -> DEEP
+            -2, 1 -> AWAKE
+            -3, 2 -> REM
+            -5, 3 -> LIGHT
+            -6, 4 -> DEEP
             else -> UNKNOWN
         }
     }
@@ -103,7 +111,10 @@ data class LifelogSleepSession(
     val remMinutes: Int,
     val awakeMinutes: Int,
     val sleepScore: Int? = null,
-    val segments: List<LifelogSleepSegment> = emptyList()
+    val segments: List<LifelogSleepSegment> = emptyList(),
+    val actualSleepMinutes: Int = (totalDurationMinutes - awakeMinutes).coerceAtLeast(0),
+    val transitionCount: Int = if (segments.isEmpty()) 0 else segments.size + 1,
+    val sleepContinuity: Float? = null
 )
 
 data class LifelogNightlyRecharge(
@@ -120,13 +131,27 @@ data class LifelogNightlyRecharge(
     val baselineHrvMs: Int?,
     val breathingRate: Float?,
     val baselineBreathingRate: Float?,
-    val sleepScore: Int?
+    val sleepScore: Int?,
+    val rechargeFeedbackCode: Int? = null,
+    val ansChargeRaw: Float? = ansCharge,
+    val sleepTotalMinutes: Int? = null,
+    val sleepActualMinutes: Int? = null,
+    val sleepContinuity: Float? = null,
+    val sleepLongInterruptionsMinutes: Int? = null,
+    val sleepRemMinutes: Int? = null,
+    val sleepDeepMinutes: Int? = null,
+    val sleepLightMinutes: Int? = null,
+    val sleepStartLocalTime: LocalDateTime? = null,
+    val sleepEndLocalTime: LocalDateTime? = null,
+    val exerciseTipCode: Int? = null,
+    val sleepTipCode: Int? = null,
+    val vitalityTipCode: Int? = null
 ) {
     val rechargeStatusLabelRu: String
         get() = when (rechargeStatusCode) {
             1 -> "Очень плохое"
             2 -> "Плохое"
-            3 -> "Удовлетворительное"
+            3 -> "Компромиссное"
             4 -> "Хорошее"
             5 -> "Отличное"
             6 -> "Превосходное"
@@ -135,11 +160,11 @@ data class LifelogNightlyRecharge(
 
     val ansStatusLabelRu: String
         get() = when (ansStatusCode) {
-            1 -> "Ниже нормы"
-            2 -> "Слегка ниже"
+            1 -> "Намного ниже нормы"
+            2 -> "Ниже нормы"
             3 -> "В норме"
             4 -> "Выше нормы"
-            5 -> "Отличное ВНС"
+            5 -> "Намного выше нормы"
             else -> "Нет оценки"
         }
 }
@@ -232,7 +257,11 @@ data class DecodedLifelogDump(
 object LifelogDecoder {
     const val HEADER_SIZE = 20
     const val INVALID_BYTE_SENTINEL = 0xFE
+    const val INVALID_INT8_SENTINEL = 0x7E
     const val INVALID_UINT16_SENTINEL = 0xFEFE
+    const val SLEEP_RECORD_STRIDE = 2016
+    const val NIGHTLY_RECHARGE_STRIDE = 55
+    const val SMART_ALERT_TRACE_STRIDE = 395
 
     const val TAG_STEPS: Byte = 0x50
     const val TAG_CALORIES: Byte = 0x51
@@ -407,19 +436,18 @@ object LifelogDecoder {
                 }
 
                 TAG_SLEEP -> {
-                    val parsed = parseSleepRecord(rec.payload)
-                    if (parsed != null) {
-                        sleepSessions.add(parsed)
-                    }
+                    val parsedList = parseSleepRecords(rec.payload, tzMinutes)
+                    sleepSessions.addAll(parsedList)
+                    val firstSleep = parsedList.firstOrNull()
                     sections.add(
                         LifelogSectionSummary(
                             tag = rec.tag,
                             tagName = "Сон и фазы (0x53)",
                             offset = rec.offset,
                             totalLength = rec.totalLength,
-                            recordCount = if (parsed != null) 1 else 0,
-                            detail = parsed?.let {
-                                "${it.totalDurationMinutes / 60}ч ${it.totalDurationMinutes % 60}м (${it.segments.size} сегм.)"
+                            recordCount = parsedList.size,
+                            detail = firstSleep?.let {
+                                "${it.totalDurationMinutes / 60}ч ${it.totalDurationMinutes % 60}м (${it.transitionCount} перех., ${it.segments.size} сегм.)"
                             } ?: "пустой блок сна"
                         )
                     )
@@ -443,7 +471,7 @@ object LifelogDecoder {
                 }
 
                 TAG_NIGHTLY_RECHARGE -> {
-                    val parsedList = parseNightlyRechargeRecords(rec.payload)
+                    val parsedList = parseNightlyRechargeRecords(rec.payload, tzMinutes)
                     nightlyRecharges.addAll(parsedList)
                     sections.add(
                         LifelogSectionSummary(
@@ -453,7 +481,8 @@ object LifelogDecoder {
                             totalLength = rec.totalLength,
                             recordCount = parsedList.size,
                             detail = parsedList.firstOrNull()?.let { nr ->
-                                "оценка сна=${nr.sleepScore ?: "—"}, ВСР=${nr.hrvRmssdMs ?: "—"} мс"
+                                val ansText = nr.ansCharge?.let { formatSignedOneDecimal(it) } ?: "—"
+                                "ВНС=$ansText, оценка сна=${nr.sleepScore ?: "—"}, ВСР=${nr.hrvRmssdMs ?: "—"} мс"
                             } ?: "нет записей"
                         )
                     )
@@ -513,12 +542,33 @@ object LifelogDecoder {
                     )
                 }
 
+                TAG_TRACE_395 -> {
+                    val count = rec.payload.size / SMART_ALERT_TRACE_STRIDE
+                    val firstTs = if (rec.payload.size >= 7) {
+                        val recTz = validTimezoneMinutesOrNull(rec.payload[6]) ?: tzMinutes
+                        parseBcdDateTime6(rec.payload, 0)?.plusMinutes(recTz.toLong())
+                    } else null
+                    sections.add(
+                        LifelogSectionSummary(
+                            tag = rec.tag,
+                            tagName = "Трассировка Smart Alert (0x73)",
+                            offset = rec.offset,
+                            totalLength = rec.totalLength,
+                            recordCount = count.coerceAtLeast(if (rec.payload.isNotEmpty()) 1 else 0),
+                            detail = if (firstTs != null) {
+                                "${formatTime(firstTs)} ($count зап. × ${SMART_ALERT_TRACE_STRIDE} Б)"
+                            } else {
+                                "${rec.payload.size} байт"
+                            }
+                        )
+                    )
+                }
+
                 else -> {
                     val name = when (rec.tag) {
                         TAG_STEP_REMINDER -> "Напоминания о шагах (0x57)"
                         TAG_BREATHING_EXERCISE -> "Дыхательные упражнения (0x58)"
                         TAG_BLOOD_OXYGEN -> "Уровень кислорода SpO2 (0x59)"
-                        TAG_TRACE_395 -> "Детальная трассировка (0x73)"
                         else -> "Блок 0x${hexByte(rec.tag)}"
                     }
                     sections.add(
@@ -535,6 +585,8 @@ object LifelogDecoder {
             }
         }
 
+        val pairedSleepSessions = pairSleepSessionsWithNightlyRecharges(sleepSessions, nightlyRecharges)
+
         val digests = buildDailyDigests(
             headerLocalTime = headerLocalTime,
             headerSteps = headerSteps,
@@ -545,7 +597,7 @@ object LifelogDecoder {
             calorieSamples = calorieSamples,
             heartRateSamples = heartRateSamples,
             activitySamples = activitySamples,
-            sleepSessions = sleepSessions,
+            sleepSessions = pairedSleepSessions,
             nightlyRecharges = nightlyRecharges,
             standaloneCardio = standaloneCardio
         )
@@ -664,8 +716,8 @@ object LifelogDecoder {
             .mapNotNull { it.sleep }
             .maxWithOrNull(compareBy<LifelogSleepSession> { it.segments.size }.thenBy { it.totalDurationMinutes })
         val mergedSleep = rawMergedSleep?.let { session ->
-            if (session.sleepScore == null && mergedRecharge?.sleepScore != null) {
-                session.copy(sleepScore = mergedRecharge.sleepScore)
+            if (mergedRecharge != null) {
+                enrichSleepWithNightlyRecharge(session, mergedRecharge)
             } else {
                 session
             }
@@ -933,8 +985,7 @@ object LifelogDecoder {
             val off = idx * 4
             val raw = readUint16Le(payload, off)
             val steps = if (raw == INVALID_UINT16_SENTINEL || raw == 0xFFFF) 0 else raw
-            val tz = (payload[off + 2].toInt() * 15).takeIf { payload[off + 2].toInt() != 0x7F }
-                ?: defaultTzMinutes
+            val tz = validTimezoneMinutesOrNull(payload[off + 2]) ?: defaultTzMinutes
             // Index 0 is the most-recent slot, stepping backwards in 5-min increments
             val utc = alignedAnchor.minusMinutes((idx * 5).toLong())
             LifelogStepSample(
@@ -958,8 +1009,7 @@ object LifelogDecoder {
             val off = idx * 4
             val raw = readUint16Le(payload, off)
             val validRaw = if (raw == INVALID_UINT16_SENTINEL || raw == 0xFFFF) 0 else raw
-            val tz = (payload[off + 2].toInt() * 15).takeIf { payload[off + 2].toInt() != 0x7F }
-                ?: defaultTzMinutes
+            val tz = validTimezoneMinutesOrNull(payload[off + 2]) ?: defaultTzMinutes
             val utc = alignedAnchor.minusMinutes((idx * 5).toLong())
             LifelogCalorieSample(
                 utcTime = utc,
@@ -984,8 +1034,7 @@ object LifelogDecoder {
             val rawBpm = payload[off].toInt() and 0xFF
             val reliability = payload[off + 1].toInt() and 0xFF
             val bpm = if (rawBpm in 25..240 && rawBpm != INVALID_BYTE_SENTINEL) rawBpm else null
-            val tz = (payload[off + 2].toInt() * 15).takeIf { payload[off + 2].toInt() != 0x7F }
-                ?: defaultTzMinutes
+            val tz = validTimezoneMinutesOrNull(payload[off + 2]) ?: defaultTzMinutes
             val utc = alignedAnchor.minusMinutes((idx * 2).toLong())
             LifelogHeartRateSample(
                 utcTime = utc,
@@ -1007,8 +1056,7 @@ object LifelogDecoder {
         return (0 until count).map { idx ->
             val off = idx * 3
             val code = payload[off].toInt() and 0xFF
-            val tz = (payload[off + 1].toInt() * 15).takeIf { payload[off + 1].toInt() != 0x7F }
-                ?: defaultTzMinutes
+            val tz = validTimezoneMinutesOrNull(payload[off + 1]) ?: defaultTzMinutes
             val utc = anchorUtc.minusMinutes(idx.toLong())
             LifelogActivitySample(
                 utcTime = utc,
@@ -1020,33 +1068,67 @@ object LifelogDecoder {
         }.reversed()
     }
 
-    private fun parseSleepRecord(payload: ByteArray): LifelogSleepSession? {
-        if (payload.size < 16) return null
-        val year = 2000 + bcdToInt(payload[0])
-        val month = bcdToInt(payload[1]).coerceIn(1, 12)
-        val day = bcdToInt(payload[2]).coerceIn(1, 31)
-        val hour = bcdToInt(payload[3]).coerceIn(0, 23)
-        val minute = bcdToInt(payload[4]).coerceIn(0, 59)
-        val second = bcdToInt(payload[5]).coerceIn(0, 59)
-        val tzMinutes = payload[6].toInt() * 15
+    private fun parseSleepRecords(
+        payload: ByteArray,
+        defaultTzMinutes: Int
+    ): List<LifelogSleepSession> {
+        if (payload.size < 16) return emptyList()
+        if (payload.size < SLEEP_RECORD_STRIDE) {
+            return listOfNotNull(parseSingleSleepRecord(payload, 0, payload.size, defaultTzMinutes))
+        }
+        val result = mutableListOf<LifelogSleepSession>()
+        var base = 0
+        while (base + SLEEP_RECORD_STRIDE <= payload.size) {
+            parseSingleSleepRecord(payload, base, SLEEP_RECORD_STRIDE, defaultTzMinutes)?.let {
+                result.add(it)
+            }
+            base += SLEEP_RECORD_STRIDE
+        }
+        return result
+    }
 
-        val startUtc = runCatching {
-            LocalDateTime.of(year, month, day, hour, minute, second)
-        }.getOrNull() ?: return null
+    private fun parseSingleSleepRecord(
+        payload: ByteArray,
+        base: Int,
+        recordLength: Int,
+        defaultTzMinutes: Int
+    ): LifelogSleepSession? {
+        if (recordLength < 16 || base + recordLength > payload.size) return null
+        val startUtc = parseBcdDateTime6(payload, base) ?: return null
+        val tzMinutes = validTimezoneMinutesOrNull(payload[base + 6]) ?: defaultTzMinutes
         val startLocal = startUtc.plusMinutes(tzMinutes.toLong())
 
         val rawTransitions = mutableListOf<Pair<Long, LifelogSleepStageType>>()
-        var pos = 8
+        // Fixed 2016-byte records contain 8-byte header + 250 * 8-byte transitions + 8-byte trailing sentinel
+        val transitionsEnd = base + minOf(recordLength, 8 + 250 * 8)
+        var pos = base + 8
         var entriesRead = 0
-        while (pos + 8 <= payload.size && entriesRead < 250) {
+        while (pos + 8 <= transitionsEnd && entriesRead < 250) {
             val offsetSeconds = readUint32Le(payload, pos)
-            val stageRaw = readUint32Le(payload, pos + 4).toInt()
+            val stageRaw = readInt32Le(payload, pos + 4)
             pos += 8
             entriesRead++
-            if (offsetSeconds == 0xFFFFFFFFL || offsetSeconds == 0xFEFEFEFEL) break
-            val stage = LifelogSleepStageType.fromRawCode(stageRaw and 0xFF)
+
+            // End-of-table / invalid sentinels verified in RawLifeLog3515Parser._parseSleep
+            if (offsetSeconds == 0xFFFFFFFFL || offsetSeconds == 0xFFFFFFFEL || offsetSeconds == 0xFEFEFEFEL) {
+                break
+            }
+            if (stageRaw == 0x7FFFFFFE || stageRaw == -1) {
+                break
+            }
+            // Unused zero-padded slots after the final wake transition
+            if (rawTransitions.isNotEmpty() && offsetSeconds == 0L && stageRaw == 0) {
+                break
+            }
+
+            val stage = LifelogSleepStageType.fromRawCode(stageRaw)
             if (stage == LifelogSleepStageType.UNKNOWN && rawTransitions.isNotEmpty()) {
-                rawTransitions.add(offsetSeconds to stage)
+                if (offsetSeconds > rawTransitions.last().first) {
+                    rawTransitions.add(offsetSeconds to stage)
+                }
+                break
+            }
+            if (rawTransitions.isNotEmpty() && offsetSeconds < rawTransitions.last().first) {
                 break
             }
             rawTransitions.add(offsetSeconds to stage)
@@ -1075,36 +1157,60 @@ object LifelogDecoder {
             }
         }
 
-        val totalSec = rawTransitions.last().first.coerceAtLeast(deepSec + lightSec + remSec + awakeSec)
-        val endLocal = startLocal.plusSeconds(totalSec)
+        if (segments.isEmpty()) return null
+
+        val lastOffsetSec = rawTransitions.last().first.coerceAtLeast(deepSec + lightSec + remSec + awakeSec)
+        val leadingPreSleepAwakeSec = if (
+            segments.size >= 2 &&
+            segments.first().stage == LifelogSleepStageType.AWAKE &&
+            segments.first().startOffsetSeconds == 0L
+        ) {
+            segments.first().durationSeconds
+        } else {
+            0L
+        }
+
+        val totalSleepSpanSec = (lastOffsetSec - leadingPreSleepAwakeSec).coerceAtLeast(0L)
+        val actualSleepSec = deepSec + lightSec + remSec
+        val totalMinutes = (totalSleepSpanSec / 60L).toInt()
+        val actualMinutes = (actualSleepSec / 60L).toInt()
+        val interruptedMinutes = (totalMinutes - actualMinutes).coerceAtLeast(0)
+        val endLocal = startLocal.plusSeconds(lastOffsetSec)
 
         return LifelogSleepSession(
             date = endLocal.toLocalDate(),
             startLocalTime = startLocal,
             endLocalTime = endLocal,
-            totalDurationMinutes = (totalSec / 60L).toInt(),
+            totalDurationMinutes = totalMinutes,
             deepMinutes = (deepSec / 60L).toInt(),
             lightMinutes = (lightSec / 60L).toInt(),
             remMinutes = (remSec / 60L).toInt(),
-            awakeMinutes = (awakeSec / 60L).toInt(),
-            segments = segments
+            awakeMinutes = interruptedMinutes,
+            segments = segments,
+            actualSleepMinutes = actualMinutes,
+            transitionCount = rawTransitions.size
         )
     }
 
-    private fun parseNightlyRechargeRecords(payload: ByteArray): List<LifelogNightlyRecharge> {
+    private fun parseNightlyRechargeRecords(
+        payload: ByteArray,
+        defaultTzMinutes: Int
+    ): List<LifelogNightlyRecharge> {
         val result = mutableListOf<LifelogNightlyRecharge>()
-        val stride = 55
         var base = 0
-        while (base + stride <= payload.size) {
+        while (base + NIGHTLY_RECHARGE_STRIDE <= payload.size) {
             val year = 2000 + bcdToInt(payload[base])
             val month = bcdToInt(payload[base + 1]).coerceIn(1, 12)
             val day = bcdToInt(payload[base + 2]).coerceIn(1, 31)
-            val date = runCatching { LocalDate.of(year, month, day) }.getOrNull()
-            if (date != null) {
+            val baseDate = runCatching { LocalDate.of(year, month, day) }.getOrNull()
+            if (baseDate != null) {
+                val tzMinutes = validTimezoneMinutesOrNull(payload[base + 3]) ?: defaultTzMinutes
                 val rechargeStatus = validByteOrNull(payload[base + 5])
-                val ansStatus = validByteOrNull(payload[base + 6])
-                val sleepChargeStatus = validByteOrNull(payload[base + 7])
-                val ansCharge = readFloat32Le(payload, base + 8).takeIf { it.isFinite() && it in -15f..15f }
+                val rechargeFeedback = validByteOrNull(payload[base + 6])
+                val ansFeedback = validByteOrNull(payload[base + 7])
+                val ansChargeRaw = readFloat32Le(payload, base + 8)
+                    .takeIf { it.isFinite() && it >= -20f && it <= 20f }
+                val ansChargeTruncated = ansChargeRaw?.let { truncateToOneDecimal(it) }
                 val avgNightHr = validHeartRateOrNull(payload[base + 12].toInt() and 0xFF)
                 val baseHr = validHeartRateOrNull(payload[base + 13].toInt() and 0xFF)
                 val avgHrInterval = validUint16OrNull(readUint16Le(payload, base + 14))
@@ -1115,14 +1221,58 @@ object LifelogDecoder {
                 val baseBreath = readFloat32Le(payload, base + 26).takeIf { it.isFinite() && it in 4f..45f }
                 val sleepScoreRaw = payload[base + 30].toInt() and 0xFF
                 val sleepScore = if (sleepScoreRaw in 1..100) sleepScoreRaw else null
+                val sleepFeedback = validByteOrNull(payload[base + 31])
+
+                val sleepTotalMinutes = parseHoursMinutesOrNull(payload[base + 32], payload[base + 33])
+                val sleepActualMinutes = parseHoursMinutesOrNull(payload[base + 34], payload[base + 35])
+                val sleepContinuity = readFloat32Le(payload, base + 36)
+                    .takeIf { it.isFinite() && it in 0.5f..5.5f }
+                    ?.let { truncateToOneDecimal(it) }
+                val sleepLongInterruptions = validNullableUint8(payload[base + 40])
+                val sleepRemMinutes = parseHoursMinutesOrNull(payload[base + 42], payload[base + 43])
+                val sleepDeepMinutes = parseHoursMinutesOrNull(payload[base + 44], payload[base + 45])
+                val sleepLightMinutes = parseHoursMinutesOrNull(payload[base + 46], payload[base + 47])
+
+                val startHour = validHourOrNull(payload[base + 48])
+                val startMinute = validMinuteOrNull(payload[base + 49])
+                val endHour = validHourOrNull(payload[base + 50])
+                val endMinute = validMinuteOrNull(payload[base + 51])
+
+                val hasExplicitSleepClock = startHour != null && startMinute != null &&
+                    endHour != null && endMinute != null &&
+                    !(startHour == 0 && startMinute == 0 && endHour == 0 && endMinute == 0)
+
+                val sleepStartUtc = if (hasExplicitSleepClock) {
+                    LocalDateTime.of(baseDate.year, baseDate.monthValue, baseDate.dayOfMonth, startHour!!, startMinute!!)
+                } else {
+                    null
+                }
+                val sleepEndUtc = if (hasExplicitSleepClock) {
+                    val rawEnd = LocalDateTime.of(baseDate.year, baseDate.monthValue, baseDate.dayOfMonth, endHour!!, endMinute!!)
+                    if (startHour!! * 60 + startMinute!! > endHour * 60 + endMinute) {
+                        rawEnd.plusDays(1)
+                    } else {
+                        rawEnd
+                    }
+                } else {
+                    null
+                }
+                val sleepStartLocal = sleepStartUtc?.plusMinutes(tzMinutes.toLong())
+                val sleepEndLocal = sleepEndUtc?.plusMinutes(tzMinutes.toLong())
+                // Matches RawLifeLog3515ToWacsLifeLog (0x19f3984): report date is the local wake-up date
+                val reportDate = sleepEndLocal?.toLocalDate() ?: baseDate
+
+                val exerciseTip = validSignedTipCodeOrNull(payload[base + 52])
+                val sleepTip = validSignedTipCodeOrNull(payload[base + 53])
+                val vitalityTip = validSignedTipCodeOrNull(payload[base + 54])
 
                 result.add(
                     LifelogNightlyRecharge(
-                        date = date,
+                        date = reportDate,
                         rechargeStatusCode = rechargeStatus,
-                        ansStatusCode = ansStatus,
-                        sleepChargeStatusCode = sleepChargeStatus,
-                        ansCharge = ansCharge,
+                        ansStatusCode = ansFeedback,
+                        sleepChargeStatusCode = sleepFeedback,
+                        ansCharge = ansChargeTruncated,
                         avgNightHeartRateBpm = avgNightHr,
                         baselineHeartRateBpm = baseHr,
                         avgHrIntervalMs = avgHrInterval,
@@ -1131,13 +1281,91 @@ object LifelogDecoder {
                         baselineHrvMs = baseHrv,
                         breathingRate = breath,
                         baselineBreathingRate = baseBreath,
-                        sleepScore = sleepScore
+                        sleepScore = sleepScore,
+                        rechargeFeedbackCode = rechargeFeedback,
+                        ansChargeRaw = ansChargeRaw,
+                        sleepTotalMinutes = sleepTotalMinutes,
+                        sleepActualMinutes = sleepActualMinutes,
+                        sleepContinuity = sleepContinuity,
+                        sleepLongInterruptionsMinutes = sleepLongInterruptions,
+                        sleepRemMinutes = sleepRemMinutes,
+                        sleepDeepMinutes = sleepDeepMinutes,
+                        sleepLightMinutes = sleepLightMinutes,
+                        sleepStartLocalTime = sleepStartLocal,
+                        sleepEndLocalTime = sleepEndLocal,
+                        exerciseTipCode = exerciseTip,
+                        sleepTipCode = sleepTip,
+                        vitalityTipCode = vitalityTip
                     )
                 )
             }
-            base += stride
+            base += NIGHTLY_RECHARGE_STRIDE
         }
         return result
+    }
+
+    /**
+     * Pairs `0x53` Sleep sessions with `0x5A` Nightly Recharge records by record index,
+     * matching `RawLifeLog3515ToWacsLifeLog` (`0x19f3160` in `libapp.so`), so sleep onset/wake
+     * local wall-clock times, wake-up report date, and stage/duration totals stay 100% aligned
+     * with the DW-H5600-1 display.
+     */
+    private fun pairSleepSessionsWithNightlyRecharges(
+        sleepSessions: List<LifelogSleepSession>,
+        nightlyRecharges: List<LifelogNightlyRecharge>
+    ): List<LifelogSleepSession> {
+        if (sleepSessions.isEmpty() || nightlyRecharges.isEmpty()) return sleepSessions
+        return sleepSessions.mapIndexed { idx, session ->
+            val nr = nightlyRecharges.getOrNull(idx)
+                ?: nightlyRecharges.firstOrNull { it.date == session.date }
+            if (nr != null) {
+                enrichSleepWithNightlyRecharge(session, nr)
+            } else {
+                session
+            }
+        }
+    }
+
+    private fun enrichSleepWithNightlyRecharge(
+        session: LifelogSleepSession,
+        nr: LifelogNightlyRecharge
+    ): LifelogSleepSession {
+        val totalMin = nr.sleepTotalMinutes ?: session.totalDurationMinutes
+        val actualMin = nr.sleepActualMinutes ?: session.actualSleepMinutes
+        val awakeMin = if (nr.sleepTotalMinutes != null && nr.sleepActualMinutes != null) {
+            (totalMin - actualMin).coerceAtLeast(0)
+        } else {
+            session.awakeMinutes
+        }
+        return session.copy(
+            date = nr.date,
+            startLocalTime = nr.sleepStartLocalTime ?: session.startLocalTime,
+            endLocalTime = nr.sleepEndLocalTime ?: session.endLocalTime,
+            totalDurationMinutes = totalMin,
+            deepMinutes = nr.sleepDeepMinutes ?: session.deepMinutes,
+            lightMinutes = nr.sleepLightMinutes ?: session.lightMinutes,
+            remMinutes = nr.sleepRemMinutes ?: session.remMinutes,
+            awakeMinutes = awakeMin,
+            sleepScore = session.sleepScore ?: nr.sleepScore,
+            actualSleepMinutes = actualMin,
+            sleepContinuity = session.sleepContinuity ?: nr.sleepContinuity
+        )
+    }
+
+    /**
+     * Truncates a float value toward zero to 1 decimal place (matching DW-H5600-1 screen display,
+     * e.g. `-6.057f -> -6.0f`, while guarding IEEE-754 binary representations like `4.2f -> 4.2f`).
+     */
+    fun truncateToOneDecimal(value: Float): Float {
+        val scaled = value.toDouble() * 10.0
+        val adjusted = if (scaled >= 0.0) scaled + 1e-5 else scaled - 1e-5
+        val truncated = adjusted.toInt() / 10.0f
+        return if (truncated == 0.0f) 0.0f else truncated
+    }
+
+    fun formatSignedOneDecimal(value: Float): String {
+        val truncated = truncateToOneDecimal(value)
+        return String.format(Locale.US, "%+.1f", truncated)
     }
 
     private fun parseCardioStatusRecords(payload: ByteArray): List<LifelogCardioStatus> {
@@ -1320,13 +1548,15 @@ object LifelogDecoder {
     private fun sniffTimezoneOffsetMinutes(tag: Byte, payload: ByteArray): Int? {
         return when (tag) {
             TAG_STEPS, TAG_CALORIES, TAG_HEART_RATE ->
-                if (payload.size >= 4) payload[2].toInt() * 15 else null
+                if (payload.size >= 4) validTimezoneMinutesOrNull(payload[2]) else null
             TAG_ACTION_ANALYSIS ->
-                if (payload.size >= 3) payload[1].toInt() * 15 else null
+                if (payload.size >= 3) validTimezoneMinutesOrNull(payload[1]) else null
             TAG_TRACE_32 ->
-                if (payload.size >= 7) payload[5].toInt() * 15 else null
-            TAG_DAILY_SUMMARY, TAG_NIGHTLY_RECHARGE ->
-                if (payload.size >= 5) payload[3].toInt() * 15 else null
+                if (payload.size >= 7) validTimezoneMinutesOrNull(payload[5]) else null
+            TAG_SLEEP, TAG_TRACE_395 ->
+                if (payload.size >= 8) validTimezoneMinutesOrNull(payload[6]) else null
+            TAG_DAILY_SUMMARY, TAG_NIGHTLY_RECHARGE, TAG_CARDIO_STATUS ->
+                if (payload.size >= 5) validTimezoneMinutesOrNull(payload[3]) else null
             else -> null
         }
     }
@@ -1361,6 +1591,17 @@ object LifelogDecoder {
         return runCatching { LocalDateTime.of(year, month, day, hour, minute) }.getOrNull()
     }
 
+    private fun parseBcdDateTime6(bytes: ByteArray, offset: Int): LocalDateTime? {
+        if (offset + 6 > bytes.size) return null
+        val year = 2000 + bcdToInt(bytes[offset])
+        val month = bcdToInt(bytes[offset + 1])
+        val day = bcdToInt(bytes[offset + 2])
+        val hour = bcdToInt(bytes[offset + 3])
+        val minute = bcdToInt(bytes[offset + 4])
+        val second = bcdToInt(bytes[offset + 5])
+        return runCatching { LocalDateTime.of(year, month, day, hour, minute, second) }.getOrNull()
+    }
+
     private fun alignDownMinutes(time: LocalDateTime, intervalMinutes: Int): LocalDateTime {
         val alignedMinute = (time.minute / intervalMinutes) * intervalMinutes
         return time.withMinute(alignedMinute).withSecond(0).withNano(0)
@@ -1383,8 +1624,21 @@ object LifelogDecoder {
             ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
     }
 
+    private fun readInt32Le(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
     private fun readFloat32Le(bytes: ByteArray, offset: Int): Float {
         return ByteBuffer.wrap(bytes, offset, 4).order(ByteOrder.LITTLE_ENDIAN).float
+    }
+
+    private fun validTimezoneMinutesOrNull(byte: Byte): Int? {
+        val quarters = byte.toInt()
+        if (quarters == INVALID_INT8_SENTINEL || quarters !in -48..56) return null
+        return quarters * 15
     }
 
     private fun validHeartRateOrNull(value: Int): Int? =
@@ -1393,6 +1647,33 @@ object LifelogDecoder {
     private fun validByteOrNull(byte: Byte): Int? {
         val v = byte.toInt() and 0xFF
         return if (v == 0 || v == INVALID_BYTE_SENTINEL || v == 0xFF) null else v
+    }
+
+    private fun validNullableUint8(byte: Byte): Int? {
+        val v = byte.toInt() and 0xFF
+        return if (v == INVALID_BYTE_SENTINEL || v == 0xFF) null else v
+    }
+
+    private fun validHourOrNull(byte: Byte): Int? {
+        val v = byte.toInt() and 0xFF
+        return if (v in 0..23) v else null
+    }
+
+    private fun validMinuteOrNull(byte: Byte): Int? {
+        val v = byte.toInt() and 0xFF
+        return if (v in 0..59) v else null
+    }
+
+    private fun parseHoursMinutesOrNull(hoursByte: Byte, minutesByte: Byte): Int? {
+        val h = validHourOrNull(hoursByte) ?: return null
+        val m = validMinuteOrNull(minutesByte) ?: return null
+        val total = h * 60 + m
+        return if (total > 0) total else null
+    }
+
+    private fun validSignedTipCodeOrNull(byte: Byte): Int? {
+        val v = byte.toInt()
+        return if (v == INVALID_INT8_SENTINEL || v < 0) null else v
     }
 
     private fun validUint16OrNull(value: Int): Int? =
